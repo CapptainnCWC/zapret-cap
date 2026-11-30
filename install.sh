@@ -30,15 +30,15 @@ install_packages()
 {
 	[ -n "${ZAPRET_SKIP_PACKAGES:-}" ] && return 0
 	if command -v apt-get >/dev/null 2>&1; then
-		apt-get update && apt-get install -y make gcc pkg-config zlib1g-dev libcap-dev libnetfilter-queue-dev libmnl-dev libnfnetlink-dev libluajit-5.1-dev curl nftables iputils-ping
+		apt-get update && apt-get install -y make gcc pkg-config zlib1g-dev libcap-dev libnetfilter-queue-dev libmnl-dev libnfnetlink-dev libluajit-5.1-dev curl nftables iproute2 util-linux iputils-ping python3-aioquic python3-httpx python3-h2 python3-certifi
 	elif command -v dnf >/dev/null 2>&1; then
-		dnf install -y make gcc pkgconf-pkg-config zlib-devel libcap-devel libnetfilter_queue-devel libmnl-devel libnfnetlink-devel luajit-devel curl nftables iputils
+		dnf install -y make gcc pkgconf-pkg-config zlib-devel libcap-devel libnetfilter_queue-devel libmnl-devel libnfnetlink-devel luajit-devel curl nftables iproute util-linux iputils
 	elif command -v pacman >/dev/null 2>&1; then
-		pacman -S --needed --noconfirm make gcc pkgconf zlib libcap libnetfilter_queue libmnl libnfnetlink luajit curl nftables iputils
+		pacman -S --needed --noconfirm make gcc pkgconf zlib libcap libnetfilter_queue libmnl libnfnetlink luajit curl nftables iproute2 util-linux iputils
 	elif command -v zypper >/dev/null 2>&1; then
-		zypper --non-interactive install make gcc pkg-config zlib-devel libcap-devel libnetfilter_queue-devel libmnl-devel libnfnetlink-devel luajit-devel curl nftables iputils
+		zypper --non-interactive install make gcc pkg-config zlib-devel libcap-devel libnetfilter_queue-devel libmnl-devel libnfnetlink-devel luajit-devel curl nftables iproute2 util-linux iputils
 	elif command -v apk >/dev/null 2>&1; then
-		apk add make gcc musl-dev pkgconf zlib-dev libcap-dev libnetfilter_queue-dev libmnl-dev libnfnetlink-dev luajit-dev curl nftables iputils bash
+		apk add make gcc musl-dev pkgconf zlib-dev libcap-dev libnetfilter_queue-dev libmnl-dev libnfnetlink-dev luajit-dev curl nftables iproute2 util-linux iputils bash
 	else
 		echo "Менеджер пакетов не распознан. Установите вручную: make, gcc, pkg-config, zlib, libcap,"
 		echo "libnetfilter_queue, libmnl, libnfnetlink, luajit (с заголовками для разработки), curl, nftables."
@@ -99,6 +99,18 @@ install_shortcut()
 
 echo "=== 1/4. Установка необходимых пакетов ==="
 install_packages || die "Не удалось установить пакеты. Проверьте интернет и повторите запуск."
+if [ -z "${ZAPRET_SKIP_PACKAGES:-}" ] && ! python3 -I -c 'from aioquic.asyncio import connect' 2>/dev/null; then
+	if command -v dnf >/dev/null; then
+		dnf install -y 'python3dist(aioquic)'
+	elif command -v pacman >/dev/null; then
+		pacman -S --needed --noconfirm python-aioquic
+	elif command -v zypper >/dev/null; then
+		zypper --non-interactive install 'python3dist(aioquic)'
+	elif command -v apk >/dev/null; then
+		apk add py3-aioquic
+	fi
+	python3 -I -c 'from aioquic.asyncio import connect' 2>/dev/null || echo "Для диагностики HTTP/3 установите aioquic для системного Python."
+fi
 GUI_PACKAGES=1
 install_gui_packages || GUI_PACKAGES=0
 
@@ -121,7 +133,7 @@ if [ "$SRC" != "$DST" ]; then
 		rm -rf "$DST"
 	fi
 	mkdir -p "$DST"
-	( cd "$SRC" && tar cf - --exclude=./.git --exclude=./state --exclude='./utils/test results' . ) | tar xf - -C "$DST" || die "Не удалось скопировать файлы."
+	( cd "$SRC" && tar cf - --exclude=./.git --exclude=./state --exclude='./utils/test results' --exclude=./utils/builder 		--exclude='./strategies/auto-*.conf' --exclude='./lists/auto-*.txt' . ) | tar xf - -C "$DST" || die "Не удалось скопировать файлы."
 	if [ -d "$KEEP/lists" ]; then
 		cp -a "$KEEP/lists/." "$DST/lists/"
 		cp -a "$KEEP/state" "$DST/" 2>/dev/null

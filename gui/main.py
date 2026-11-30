@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Zapret Cap: окно приложения."""
+import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -11,7 +13,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import backend as be  # noqa: E402
@@ -143,26 +145,44 @@ class HomePage:
         self.hero.append(self.progress_box)
         box.append(self.hero)
 
-        trouble = Adw.PreferencesGroup(
-            title="Сайт не открывается?",
-            description="У разных провайдеров работают разные стратегии, а со временем рабочая может перестать помогать.",
-        )
-        self.next_row = link_row(
-            "Следующая стратегия", "Самый быстрый способ. Можно нажимать несколько раз", "media-skip-forward-symbolic", self.on_next
-        )
+        telegram = Adw.PreferencesGroup()
+        self.telegram_row = action_row("Прокси Telegram", "Выключен", "network-server-symbolic")
+        self.telegram_connect = centered_button("Подключить")
+        self.telegram_connect.set_sensitive(False)
+        self.telegram_connect.connect("clicked", lambda _: in_background(
+            win.backend.telegram_link, self.on_telegram_link))
+        self.telegram_check = centered_button("Проверить")
+        self.telegram_check.connect("clicked", lambda _: win.run_job(
+            ["telegram", "check"], "Проверяю обычное подключение и медиа Telegram…", root=False,
+            on_done=self.on_telegram_check))
+        self.telegram_power = centered_button("Включить", "suggested-action")
+        self.telegram_power.connect("clicked", lambda _: self.on_telegram_power())
+        for button in (self.telegram_connect, self.telegram_check, self.telegram_power):
+            self.telegram_row.add_suffix(button)
+            win.action_widgets.append(button)
+        telegram.add(self.telegram_row)
+        box.append(telegram)
+
+        actions = Adw.PreferencesGroup()
         self.auto_row = link_row(
-            "Подобрать автоматически", "Проверит текущую и, если она не работает, найдёт рабочую", "view-refresh-symbolic", self.on_auto
+            "Автоматический подбор", "", "view-refresh-symbolic", self.open_builder
         )
         self.test_row = link_row(
-            "Полная проверка всех стратегий", "Покажет результат каждой, займёт несколько минут", "view-list-symbolic", lambda: win.show_page("strategies")
+            "Полная проверка всех стратегий", "", "view-list-symbolic", self.open_full_test
         )
+        self.h3_row = action_row("Проверка загрузки видео по HTTP/3", "8 МиБ с YouTube по QUIC при текущих настройках")
+        self.h3_button = centered_button("Проверить")
+        self.h3_button.connect("clicked", lambda _: win.run_job(
+            ["test", "h3"], "Проверяю загрузку по HTTP/3…", root=False, on_done=self.on_h3_done))
+        win.action_widgets.append(self.h3_button)
+        self.h3_row.add_suffix(self.h3_button)
         self.sites_row = link_row(
             "Добавить свой сайт", "Обход работает только для сайтов из списка", "web-browser-symbolic", lambda: win.show_page("sites")
         )
-        for row in (self.next_row, self.auto_row, self.test_row, self.sites_row):
-            trouble.add(row)
-        win.action_widgets += [self.next_row, self.auto_row]
-        box.append(trouble)
+        for row in (self.auto_row, self.test_row, self.h3_row, self.sites_row):
+            actions.add(row)
+        win.action_widgets += [self.auto_row, self.test_row]
+        box.append(actions)
 
         updates = Adw.PreferencesGroup(title="Обновления")
         self.version_row = action_row("Zapret Cap", "")
@@ -175,6 +195,10 @@ class HomePage:
         box.append(updates)
 
     def refresh(self, state):
+        telegram_running = state.flag("telegram_running")
+        self.telegram_power.set_label("Выключить" if telegram_running else "Включить")
+        self.telegram_connect.set_sensitive(telegram_running and self.win.job is None)
+        self.telegram_row.set_subtitle("Включён" if telegram_running else "Выключен")
         version, flowseal = state.get("version"), state.get("flowseal")
         if version:
             self.version_row.set_title(GLib.markup_escape_text(f"Zapret Cap {version}"))
@@ -184,9 +208,9 @@ class HomePage:
         self.hero.add_css_class("hero-on" if running else "hero-off")
         self.title.set_label("Обход работает" if running else "Обход выключен")
         if running:
-            self.subtitle.set_label(f"Стратегия: {state.strategy}")
+            self.subtitle.set_label(f"Стратегия: {state.get('running_strategy_title') or state.strategy}")
         elif state.get("current"):
-            self.subtitle.set_label(f"Нажмите кнопку, чтобы включить стратегию {state.get('current')}")
+            self.subtitle.set_label(f"Нажмите кнопку, чтобы включить стратегию {state.get('current_title') or state.get('current')}")
         else:
             self.subtitle.set_label("Нажмите кнопку, и приложение подберёт подходящую стратегию")
 
@@ -204,6 +228,28 @@ class HomePage:
                 [("later", "Отмена", None), ("general", "Включить general", None), ("auto", "Подобрать", "suggested")],
                 lambda answer: self.on_power_answer(answer),
             )
+
+    def on_telegram_power(self):
+        if self.win.state.flag("telegram_running"):
+            self.win.run_job(["telegram", "stop"], "Выключаю прокси Telegram…", root=False)
+        else:
+            self.win.run_job(["telegram", "start"], "Включаю прокси Telegram…", root=False)
+
+    def on_telegram_link(self, link):
+        if not link:
+            self.win.toast("Прокси Telegram выключен")
+            return
+        try:
+            self.win.open_uri(link)
+        except GLib.Error:
+            self.widget.get_clipboard().set(link)
+            self.win.toast("Ссылка прокси скопирована. Откройте её в Telegram.")
+
+    def on_telegram_check(self, rc, lines):
+        if rc:
+            self.win.show_failure("Проверка прокси Telegram", lines)
+        else:
+            self.win.toast(be.last_message(lines, "Проверка Telegram прошла"))
 
     def on_power_answer(self, answer):
         if answer == "auto":
@@ -235,8 +281,22 @@ class HomePage:
 
         self.win.run_job(["update-check"], "Проверяю обновления…", root=False, on_done=flowseal_done)
 
-    def on_next(self):
-        self.win.run_job(["next"], "Переключаю на следующую стратегию…", on_done=self.win.after_switch)
+    def on_h3_done(self, rc, lines):
+        fallback = "Не удалось выполнить проверку" if rc else "Проверка завершена"
+        self.h3_row.set_subtitle(GLib.markup_escape_text(be.last_message(lines, fallback)))
+
+    def open_builder(self):
+        self.win.show_page("strategies")
+        page = self.win.strategies
+        page.widget.get_vadjustment().set_value(0)
+        page.builder.start.emit("clicked")
+
+    def open_full_test(self):
+        self.win.show_page("strategies")
+        page = self.win.strategies
+        page.kind.set_selected(0)
+        page.scope.set_selected(0)
+        page.start.emit("clicked")
 
     def on_auto(self):
         self.progress_label.set_label("Проверяю текущую стратегию…")
@@ -271,6 +331,327 @@ TEST_KINDS = [
 ]
 
 
+class BuilderPanel:
+    GROUPS = {"youtube": "YouTube", "discord": "Discord", "dpi": "Тест 16–20 КБ", "user": "Пользовательские домены"}
+    EVENT_GROUPS = {**GROUPS, "youtube-quic": "YouTube HTTP/3", "user-http": "Пользовательские домены HTTP"}
+    STAGES = {"baseline": "Базовая диагностика", "presets": "Проверка готовых стратегий",
+              "ipset_fallback": "Сравнение запасных правил TCP и UDP",
+              "tcp": "Подбор TCP", "integration": "Совместная проверка",
+              "quic": "Подбор HTTP/3", "media": "Получение метаданных видео",
+              "exhaustive": "Полный перебор параметров", "browser_setup": "Подготовка Chromium", "browser": "Проверка в Chromium", "final": "Итоговая проверка"}
+    RESULTS = {"empty": "Подбор ещё не запускался", "running": "Есть сохранённый прогресс",
+               "interrupted": "Подбор остановлен", "failed": "Подбор прервался с ошибкой",
+               "complete": "Стратегия применена", "ready": "Подбор завершён", "deleted": "Подобранная стратегия удалена",
+               "preset_ready": "Найдена готовая стратегия",
+               "healthy": "Дополнительные правила TCP не нужны",
+               "partial": "Подбор завершён частично", "rolled_back": "Прежняя стратегия восстановлена"}
+
+    def __init__(self, win, parent):
+        self.win = win
+        self.running = False
+        self.status = {}
+        self.widget = Adw.PreferencesGroup(title="Своя стратегия под вашу сеть")
+        row = self.row = action_row("Автоматический подбор", self.RESULTS["empty"], "network-wired-symbolic")
+        self.start = self.button(row, "Подобрать", lambda: self.run())
+        self.resume = self.button(row, "Продолжить подбор", lambda: self.run("--resume"))
+        self.widget.add(row)
+        self.name_row = action_row("Название конфигурации")
+        self.name_entry = Gtk.Entry(placeholder_text="Например, название провайдера", max_length=80,
+                                   valign=Gtk.Align.CENTER, hexpand=True)
+        self.name_row.add_suffix(self.name_entry)
+        self.name_button = self.button(self.name_row, "Сохранить", self.save_name, busy=False)
+        self.name_button.add_css_class("suggested-action")
+        self.name_entry.connect("changed", lambda _: self.refresh_save_button())
+        self.name_entry.connect("activate", lambda _: self.save_name())
+        self.widget.add(self.name_row)
+        self.name_row.set_visible(False)
+        self.preset_row = action_row("Готовая стратегия")
+        self.button(self.preset_row, "Включить", self.apply_preset).add_css_class("suggested-action")
+        self.button(self.preset_row, "Искать дальше", lambda: self.run("--skip-preset"))
+        self.widget.add(self.preset_row)
+        self.preset_row.set_visible(False)
+        self.worker_count = Adw.ComboRow(title="Кандидатов одновременно",
+                                         model=Gtk.StringList.new(["1 · последовательно", "2", "4"]))
+        self.worker_count.set_selected(1)
+        self.widget.add(self.worker_count)
+        win.action_widgets.append(self.worker_count)
+        self.progress_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.progress_panel.add_css_class("builder-progress")
+        self.progress_label = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        self.progress_label.add_css_class("builder-progress-label")
+        self.progress = Gtk.ProgressBar()
+        self.progress_panel.append(self.progress_label)
+        self.progress_panel.append(self.progress)
+        self.progress_panel.set_visible(False)
+        self.widget.add(self.progress_panel)
+        self.stop_row = action_row("Подбор выполняется")
+        self.stop_row.set_visible(False)
+        self.button(self.stop_row, "Остановить", self.cancel, busy=False)
+        self.widget.add(self.stop_row)
+        self.log_buffer = Gtk.TextBuffer()
+        view = Gtk.TextView(buffer=self.log_buffer, editable=False, cursor_visible=False,
+                            wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=12, bottom_margin=12,
+                            left_margin=14, right_margin=14, pixels_below_lines=3, pixels_inside_wrap=2)
+        view.add_css_class("builder-log")
+        scroller = Gtk.ScrolledWindow(min_content_height=160, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      margin_top=8, margin_bottom=8, has_frame=True)
+        scroller.set_child(view)
+        self.log = Gtk.Expander(label="Журнал событий")
+        self.log.set_child(scroller)
+        self.log.set_visible(False)
+        self.widget.add(self.log)
+        self.retry_row = action_row("Не работает на деле — искать дальше")
+        self.targets = Gtk.DropDown()
+        self.retry_row.add_suffix(self.targets)
+        self.button(self.retry_row, "Искать дальше", self.reject)
+        self.widget.add(self.retry_row)
+        self.report = link_row("Открыть журнал", "", "document-open-symbolic", self.open_report)
+        self.widget.add(self.report)
+        self.rollback = action_row("Вернуть прежнюю стратегию")
+        self.button(self.rollback, "Вернуть", lambda: self.run("--rollback"))
+        self.widget.add(self.rollback)
+        parent.append(self.widget)
+        self.set_status({})
+
+    def button(self, row, label, action, busy=True):
+        button = centered_button(label)
+        button.connect("clicked", lambda _: action())
+        row.add_suffix(button)
+        if busy:
+            self.win.action_widgets.append(button)
+        return button
+
+    def reload(self):
+        in_background(self.win.backend.builder_status, self.set_status)
+
+    def set_status(self, status):
+        if self.running or status is None:
+            return
+        self.status = status
+        state = status.get("status", "empty")
+        subtitle = self.RESULTS.get(state, state)
+        if status.get("strategy"):
+            subtitle += f' · {status.get("strategy_title") or status["strategy"]}'
+        self.row.set_subtitle(subtitle)
+        self.name_row.set_visible(bool(status.get("save_pending")))
+        offer = status.get("offered_preset")
+        self.preset_row.set_visible(bool(offer))
+        if offer:
+            self.preset_row.set_subtitle(GLib.markup_escape_text(offer))
+        self.refresh_save_button()
+        self.resume.set_visible(state in {"running", "interrupted", "failed"})
+        self.report.set_visible(bool(status.get("report")))
+        self.rollback.set_visible(bool(status.get("rollback")))
+        self.groups = status.get("selected", [])
+        self.targets.set_model(Gtk.StringList.new([self.GROUPS[group] for group in self.groups]))
+        self.retry_row.set_visible(bool(self.groups) and state in {"ready", "partial", "complete", "rolled_back"})
+
+    def refresh_save_button(self, busy=False):
+        self.name_entry.set_sensitive(not busy and self.win.job is None)
+        self.name_button.set_sensitive(self.name_entry.get_sensitive() and bool(self.name_entry.get_text().strip()))
+
+    def save_name(self):
+        name = self.name_entry.get_text().strip()
+        if not self.status.get("save_pending") or not name or self.win.job is not None:
+            return
+
+        def done(rc, lines):
+            if rc == 0:
+                self.name_entry.set_text("")
+                self.name_row.set_visible(False)
+                self.win.reload_strategies()
+            self.win.finish_default(rc, lines)
+            self.reload()
+
+        self.win.run_job(["build", f"--save-name={name}"], "Сохраняю стратегию…", on_done=done)
+
+    def apply_preset(self):
+        def done(rc, lines):
+            self.win.finish_default(rc, lines)
+            self.reload()
+            self.win.reload_strategies()
+
+        self.win.run_job(["build", "--apply-preset"], "Включаю проверенную стратегию…", on_done=done)
+
+    def open_report(self):
+        path = self.status.get("report")
+        if path:
+            Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(path).get_uri())
+
+    def reject(self):
+        index = self.targets.get_selected()
+        if index < len(self.groups):
+            group = self.groups[index]
+            if group == "youtube":
+                self.win.ask("Что не работает в YouTube?", "Выберите, какие параметры пересмотреть.",
+                             [("cancel", "Отмена", None), ("site", "Не открывается сайт", None),
+                              ("video", "Не идёт видео", "suggested")],
+                             lambda answer: answer != "cancel" and self.run("--continue", "youtube:" + answer))
+            else:
+                self.run("--continue", group)
+
+    def run(self, *args):
+        if self.win.job is not None:
+            return
+        self.running = True
+        self.name_row.set_visible(False)
+        self.preset_row.set_visible(False)
+        self.name_entry.set_text("")
+        self.stage = ""
+        self.group = ""
+        self.result = None
+        self.started = time.monotonic()
+        self.log_buffer.set_text("")
+        self.log.set_visible(True)
+        self.progress.set_fraction(0)
+        self.progress_label.set_label("Запуск")
+        self.progress_panel.set_visible(True)
+        self.stop_row.set_visible(args != ("--rollback",))
+        GLib.timeout_add(1000, self.tick)
+        count = (1, 2, 4)[self.worker_count.get_selected()]
+        options = [] if count == 2 or args == ("--rollback",) else ["--workers", str(count)]
+        defer = [] if args == ("--rollback",) else ["--defer-save"]
+        self.win.run_job(["build", *defer, *options, *args], "Подбор конфигурации…",
+                         on_line=self.line, on_done=self.done, testing=True)
+
+    def tick(self):
+        if not self.running:
+            return False
+        elapsed = int(time.monotonic() - self.started)
+        text = " · ".join(filter(None, (self.group, self.stage, f"{elapsed // 60}:{elapsed % 60:02d}")))
+        self.stop_row.set_subtitle(text)
+        return True
+
+    def line(self, line):
+        if line.startswith("@"):
+            kind, _, payload = line.partition(" ")
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                return
+            if kind == "@target":
+                self.group = event["label"]
+                line = f"Цель · {self.group}"
+            elif kind == "@stage":
+                self.group = self.EVENT_GROUPS.get(event.get("group"), self.group)
+                self.stage = self.STAGES.get(event["name"], event["name"])
+                self.progress.set_fraction(0)
+                self.progress_label.set_label(self.stage)
+                line = " · ".join(filter(None, (self.group if event.get("group") else "", self.stage)))
+            elif kind == "@diagnostic":
+                label = {"dns": "DNS", "connection": "Проверка адресов", "evidence": "Уточнение результатов", "http": "Проверка HTTP"}[event["step"]]
+                completed, total = event["completed"], event["total"]
+                self.progress.set_fraction(completed / total)
+                progress = f"{label} · {completed} из {total}"
+                host = event.get("host")
+                line = f"{progress} · {host}" if host else progress
+                self.progress_label.set_label(line)
+                if event.get("address"):
+                    line = f"{progress} · {be.builder_probe_text(event)}"
+                    if "confirmed" in event:
+                        line += (" · подтверждена разница при изменении Host" if event["confirmed"]
+                                 else " · различий при изменении Host не подтверждено")
+                elif event["step"] == "dns" and host:
+                    providers = event["doh"]
+                    line += (f' · системный DNS: {len(event["system"])} адресов'
+                             f' · Cloudflare DoH: {len(providers.get("cloudflare", []))}'
+                             f' · Google DoH: {len(providers.get("google", []))}')
+            elif kind == "@probe":
+                detail = be.builder_probe_text(event)
+                line = f"Проверяю · {detail}" if event["action"] == "start" else f"Результат · {detail}"
+                if event["action"] == "start":
+                    self.progress_label.set_label(f'Проверяю · {event["host"]} · {event["address"]}')
+            elif kind == "@dns_choice":
+                line = f'{event["host"]} · выбраны адреса из DoH · {", ".join(event["addresses"])}'
+            elif kind == "@baseline_result":
+                status = {"healthy": "доступна без дополнительных правил", "search": "перехожу к кандидатам",
+                          "incomplete": "не удалось проверить все домены"}[event["status"]]
+                group = self.EVENT_GROUPS.get(event["group"], event["group"])
+                line = f'{group} · базовая проверка {event["passed"]} из {event["total"]} успешных · {status}'
+            elif kind == "@candidate":
+                line = f'Кандидат {event["index"]} · {", ".join(event["args"])}'
+            elif kind == "@preset":
+                line = f'Проверяю готовую стратегию · {event["name"]}'
+                self.progress_label.set_label(line)
+                self.progress.pulse()
+            elif kind == "@preset_target":
+                group = self.EVENT_GROUPS.get(event["group"], event["group"])
+                line = f'{event["name"]} · {group} · прошли {event["passed"]} из {event["total"]} доменов'
+                if event.get("failed"):
+                    line += " · сбой на " + ", ".join(event["failed"])
+            elif kind == "@preset_result":
+                outcome = "прошла итоговую проверку" if event["status"] == "ready" else "движок не запустил стратегию"
+                line = f'{event["name"]} · {outcome}'
+            elif kind == "@preset_rule":
+                outcome = "правило прошло" if event["ok"] else "правило отклонено"
+                line = f'{event["host"]} · {event["name"]} · {outcome}'
+            elif kind == "@fallback_candidate":
+                line = (f'IPSet «Все» · {event["transport"].upper()} · {event["source"]}'
+                        f' · вариант {event["index"]} из {event["total"]}')
+                self.progress_label.set_label(line)
+                self.progress.set_fraction(event["index"] / event["total"])
+            elif kind == "@fallback_winner":
+                line = f'IPSet «Все» · {event["transport"].upper()} · {event["source"]} · успешных доменов {event["passed"]}'
+            elif kind == "@candidate_result":
+                if event["ok"]:
+                    outcome = f'прошёл проверку · {event["completed"]} проб стабильности'
+                elif event.get("host"):
+                    outcome = "отклонён · " + be.builder_probe_text(event)
+                else:
+                    outcome = ("недостаточно адресов для проверки" if event["started"]
+                               else "движок не запустил профиль")
+                line = f'Кандидат {event["index"]} · {outcome}'
+            elif kind == "@screen":
+                if event["status"] == "ready":
+                    line = f'Изолированный отбор · {event["workers"]} одновременно'
+                    self.progress_label.set_label(line)
+                elif event["status"] == "fallback":
+                    line = "Изолированный отбор недоступен. Продолжаю последовательно."
+                    self.progress_label.set_label(line)
+                else:
+                    outcome = "нужна перепроверка" if event["status"] == "recheck" else "первичная проверка пройдена"
+                    line = f'Кандидат {event["index"]} · {outcome}'
+                    self.progress_label.set_label(line)
+                    self.progress.pulse()
+            elif kind == "@progress":
+                total = event["total"]
+                if total:
+                    self.progress.set_fraction(event["index"] / total)
+                    self.progress_label.set_label(f'Кандидат {event["index"]} из {total}')
+                else:
+                    self.progress.pulse()
+                    self.progress_label.set_label(f'Полный перебор · кандидат {event["index"]}')
+                self.tick()
+                return
+            elif kind == "@browser":
+                mode = {"tcp": "TCP", "quic": "HTTP/3", "standard": "обычный режим"}.get(event["mode"], event["mode"])
+                line = f'Chromium · {mode} · попытка {event["attempt"]} · ' + ("успешно" if event["ok"] else "сбой")
+            elif kind == "@result":
+                self.result = event["status"]
+                line = self.RESULTS.get(self.result, self.result)
+            self.tick()
+        self.log_buffer.insert(self.log_buffer.get_end_iter(), line + "\n")
+        if self.log_buffer.get_line_count() > 4000:
+            _, end = self.log_buffer.get_iter_at_line(self.log_buffer.get_line_count() - 2000)
+            self.log_buffer.delete(self.log_buffer.get_start_iter(), end)
+
+    def cancel(self):
+        self.win.backend.spawn(["build", "--cancel"], root=True)
+        self.stop_row.set_title("Останавливаю подбор")
+
+    def done(self, rc, lines):
+        self.running = False
+        self.progress_panel.set_visible(False)
+        self.stop_row.set_visible(False)
+        self.stop_row.set_title("Подбор выполняется")
+        self.reload()
+        self.win.reload_strategies()
+        if rc not in (0, 130, be.TEST_CANCELLED) and self.result != "partial":
+            self.win.show_failure("Не удалось завершить подбор", lines)
+        elif rc != be.TEST_CANCELLED:
+            self.win.toast(be.last_message(lines, "Подбор остановлен"))
+
+
 class StrategiesPage:
     def __init__(self, win):
         self.win = win
@@ -283,6 +664,7 @@ class StrategiesPage:
         self.run_results = {}
         self.run_kind = "full"
 
+        self.builder = BuilderPanel(win, box)
         check = Adw.PreferencesGroup(
             title="Проверка стратегий",
             description="Приложение по очереди включит стратегии и проверит, открываются ли сайты, не замирает ли соединение "
@@ -338,12 +720,53 @@ class StrategiesPage:
         self.best_group.set_visible(False)
         box.append(self.best_group)
 
-        self.list_group = Adw.PreferencesGroup(
+        list_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        list_note = Adw.PreferencesGroup(
             title="Все стратегии",
             description="Сначала стратегии, которые открывают больше сайтов, при равенстве — с меньшим замиранием на 16-20 КБ, "
             "затем — с лучшей загрузкой видео. Нажмите на стратегию, чтобы включить её.",
         )
-        box.append(self.list_group)
+        list_section.append(list_note)
+        transfer = Gtk.Box(spacing=8)
+        self.import_button = centered_button("Импорт", "profile-transfer")
+        self.import_button.set_tooltip_text("Импортировать профиль")
+        self.import_button.connect("clicked", lambda _: self.profile_file(Gtk.FileChooserAction.OPEN, self.import_file))
+        self.export_button = centered_button("Экспорт", "profile-transfer")
+        self.export_button.connect("clicked", lambda _: self.choose_export_profile())
+        self.win.action_widgets.extend((self.import_button, self.export_button))
+        transfer.append(self.import_button)
+        transfer.append(self.export_button)
+        list_section.append(transfer)
+        self.list_group = Adw.PreferencesGroup()
+        list_section.append(self.list_group)
+        box.append(list_section)
+        self.refresh_export_button()
+
+    def refresh_export_button(self, busy=False):
+        has_profiles = any(item.custom for item in self.strategies)
+        self.export_button.set_sensitive(has_profiles and not busy)
+        self.export_button.set_tooltip_text(
+            "Экспортировать пользовательский профиль" if has_profiles else "Нет пользовательских профилей для экспорта")
+
+    def choose_export_profile(self):
+        profiles = [item for item in be.sort_strategies(self.strategies) if item.custom]
+        if not profiles:
+            return
+        picker = Adw.ComboRow(title="Профиль", model=Gtk.StringList.new([item.title for item in profiles]))
+        for index, item in enumerate(profiles):
+            if item.name == self.win.state.get("current"):
+                picker.set_selected(index)
+                break
+        group = Adw.PreferencesGroup()
+        group.add(picker)
+
+        def answer(response):
+            selected = picker.get_selected()
+            if response == "export" and selected < len(profiles) and self.win.job is None:
+                self.export_file(profiles[selected])
+
+        self.win.ask("Экспорт профиля", "", [("cancel", "Отмена", None), ("export", "Экспортировать", "suggested")],
+                     answer, extra_child=group)
 
     def refresh(self, state):
         for name, row in self.rows.items():
@@ -358,6 +781,9 @@ class StrategiesPage:
         for row in list(self.rows.values()):
             self.list_group.remove(row)
         previous = {name: row.pick.get_active() for name, row in self.rows.items()}
+        for row in self.rows.values():
+            for button in row.profile_buttons:
+                self.win.action_widgets.remove(button)
         self.rows = {}
         for item in be.sort_strategies(strategies):
             row = self.make_row(item)
@@ -366,11 +792,13 @@ class StrategiesPage:
             self.list_group.add(row)
         self.apply_scope()
         self.refresh(self.win.state)
+        self.refresh_export_button(self.win.job is not None)
         if self.best_group.get_visible():
             self.show_best()
 
     def make_row(self, item):
-        row = action_row(item.name)
+        row = action_row(item.title)
+        row.profile_buttons = []
         row.set_activatable(True)
         row.connect("activated", lambda _: self.apply(item.name))
         row.pick = Gtk.CheckButton(valign=Gtk.Align.CENTER)
@@ -392,8 +820,94 @@ class StrategiesPage:
         row.add_suffix(row.sites_badge)
         row.add_suffix(row.freeze_badge)
         row.add_suffix(row.video_badge)
+        if item.custom:
+            delete = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
+            delete.add_css_class("flat")
+            delete.set_tooltip_text("Удалить профиль")
+            delete.connect("clicked", lambda _: self.delete_profile(item))
+            delete.set_sensitive(self.win.job is None)
+            row.add_suffix(delete)
+            row.profile_buttons.append(delete)
+            self.win.action_widgets.append(delete)
         self.fill_row(row, item)
         return row
+
+    def profile_file(self, action, handle, filename=None):
+        importing = action == Gtk.FileChooserAction.OPEN
+        dialog = Gtk.FileChooserNative(
+            title="Импорт стратегии" if importing else "Экспорт стратегии",
+            transient_for=self.win, modal=True, action=action,
+            accept_label="Импортировать" if importing else "Сохранить", cancel_label="Отмена")
+        self.file_dialog = dialog
+        profile_filter = Gtk.FileFilter(name="Профиль Zapret Cap (*.zapret.json)")
+        profile_filter.add_pattern("*.zapret.json")
+        dialog.add_filter(profile_filter)
+        if filename:
+            dialog.set_current_name(filename)
+
+        def selected(chooser, response):
+            file = chooser.get_file() if response == Gtk.ResponseType.ACCEPT else None
+            chooser.destroy()
+            self.file_dialog = None
+            if file and self.win.job is None:
+                handle(file)
+
+        dialog.connect("response", selected)
+        dialog.show()
+
+    def import_file(self, file):
+        def read():
+            path = file.get_path()
+            if not path:
+                return None
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        return None
+                    data = stream.read(2 * 1024 * 1024 + 1)
+                return data.decode("utf-8-sig") if len(data) <= 2 * 1024 * 1024 else None
+            except (OSError, UnicodeError):
+                return None
+
+        def ready(payload):
+            if payload is None:
+                self.win.toast("Не удалось прочитать файл профиля до 2 МиБ")
+                return
+            self.win.run_job(["profile", "import"], "Импортирую стратегию…",
+                             input_data=payload, on_done=self.profile_changed)
+
+        in_background(read, ready)
+
+    def export_file(self, item):
+        def save(file):
+            def write():
+                try:
+                    result = self.win.backend.export_profile(item.name)
+                    if result.returncode:
+                        return result.stderr.strip() or "Не удалось экспортировать профиль"
+                    file.replace_contents(result.stdout.encode(), None, False, Gio.FileCreateFlags.REPLACE_DESTINATION, None)
+                    return ""
+                except GLib.Error as error:
+                    return error.message
+
+            in_background(write, lambda error: self.win.toast(
+                "Профиль экспортирован" if error == "" else error or "Не удалось записать файл профиля"))
+
+        self.profile_file(Gtk.FileChooserAction.SAVE, save, f"{item.title}.zapret.json")
+
+    def delete_profile(self, item):
+        def answer(response):
+            if response == "delete":
+                self.win.run_job(["profile", "delete", item.name], "Удаляю стратегию…", on_done=self.profile_changed)
+
+        self.win.ask("Удалить профиль?", item.title, [("cancel", "Отмена", None), ("delete", "Удалить", "destructive")], answer)
+
+    def profile_changed(self, rc, lines):
+        if rc == 0:
+            self.win.reload_strategies()
+            self.builder.reload()
+        self.win.finish_default(rc, lines)
 
     @staticmethod
     def set_badge(widget, text, kind, tooltip):
@@ -491,7 +1005,7 @@ class StrategiesPage:
         if not item:
             self.best_group.set_visible(False)
             return
-        self.best_row.set_title(f"Лучшая стратегия: {GLib.markup_escape_text(item.name)}")
+        self.best_row.set_title(f"Лучшая стратегия: {GLib.markup_escape_text(item.title)}")
         self.best_row.set_subtitle(GLib.markup_escape_text(item.summary()))
         self.best_group.set_visible(True)
 
@@ -523,6 +1037,7 @@ class SitesPage:
         self.win = win
         self.widget, box = page_container()
         self.rows = {}
+        self.direct_rows = {}
 
         add = Adw.PreferencesGroup(
             title="Добавить сайт",
@@ -541,6 +1056,21 @@ class SitesPage:
         add.add(entry_box)
         box.append(add)
 
+        self.direct_group = Adw.PreferencesGroup(
+            title="Без обхода",
+            description="Домены и их поддомены идут напрямую при любом профиле и режиме IPSet.",
+        )
+        direct_box = Gtk.Box(spacing=8)
+        self.direct_entry = Gtk.Entry(hexpand=True, placeholder_text="Домен или ссылка")
+        self.direct_entry.connect("activate", lambda _: self.on_add(direct=True))
+        direct_add = centered_button("Добавить")
+        direct_add.connect("clicked", lambda _: self.on_add(direct=True))
+        win.action_widgets.append(direct_add)
+        direct_box.append(self.direct_entry)
+        direct_box.append(direct_add)
+        self.direct_group.add(direct_box)
+        box.append(self.direct_group)
+
         self.search = Gtk.SearchEntry(placeholder_text="Поиск по списку")
         self.search.connect("search-changed", lambda _: self.apply_filter())
         box.append(self.search)
@@ -550,54 +1080,66 @@ class SitesPage:
 
     def set_domains(self, domains):
         self.list_group.set_title(f"Сайты в списке: {len(domains)}")
-        for row in self.rows.values():
-            self.list_group.remove(row)
-        self.rows = {}
+        self.set_domain_rows(self.list_group, self.rows, domains)
+
+    def set_direct_domains(self, domains):
+        self.direct_group.set_title(f"Без обхода · {len(domains)}")
+        self.set_domain_rows(self.direct_group, self.direct_rows, domains, direct=True)
+
+    def set_domain_rows(self, group, rows, domains, direct=False):
+        for row in rows.values():
+            group.remove(row)
+        rows.clear()
         for domain in domains:
             # ^ в начале значит точное совпадение: так записаны поддомены в оригинальном списке
             row = action_row(domain.lstrip("^"))
             remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER)
             remove.add_css_class("flat")
             remove.set_tooltip_text("Убрать из списка")
-            remove.connect("clicked", lambda _, name=domain: self.on_remove(name))
+            remove.connect("clicked", lambda _, name=domain: self.on_remove(name, direct=direct))
             row.add_suffix(remove)
-            self.rows[domain] = row
-            self.list_group.add(row)
+            rows[domain] = row
+            group.add(row)
         self.apply_filter()
 
     def apply_filter(self):
         needle = self.search.get_text().strip().lower()
-        for domain, row in self.rows.items():
-            row.set_visible(needle in domain)
+        for rows in (self.rows, self.direct_rows):
+            for domain, row in rows.items():
+                row.set_visible(needle in domain)
 
-    def on_add(self):
-        words = self.entry.get_text().split()
+    def on_add(self, direct=False):
+        entry = self.direct_entry if direct else self.entry
+        words = entry.get_text().split()
         if not words:
-            self.entry.grab_focus()
+            entry.grab_focus()
             return
 
         def on_done(rc, lines):
             self.report(lines)
             if not any(line.endswith("не похоже на домен.") or "IP-адрес" in line for line in lines):
-                self.entry.set_text("")
+                entry.set_text("")
             self.win.reload_domains()
 
-        self.win.run_job(["add", *words], "Добавляю сайт…", on_done=on_done)
+        self.win.run_job(["direct", "add", *words] if direct else ["add", *words],
+                         "Добавляю сайт…", on_done=on_done)
 
-    def on_remove(self, domain):
+    def on_remove(self, domain, direct=False):
         self.win.ask(
             f"Убрать {domain.lstrip('^')}?",
-            "Обход для этого сайта перестанет работать.",
+            ("Сайт снова будет обрабатываться по правилам выбранного профиля." if direct
+             else "Обход для этого сайта перестанет работать."),
             [("cancel", "Отмена", None), ("remove", "Убрать", "destructive")],
-            lambda answer: answer == "remove" and self.remove(domain),
+            lambda answer: answer == "remove" and self.remove(domain, direct=direct),
         )
 
-    def remove(self, domain):
+    def remove(self, domain, direct=False):
         def on_done(rc, lines):
             self.report(lines)
             self.win.reload_domains()
 
-        self.win.run_job(["remove", domain.lstrip("^")], "Убираю сайт…", on_done=on_done)
+        args = ["direct", "remove"] if direct else ["remove"]
+        self.win.run_job([*args, domain.lstrip("^")], "Убираю сайт…", on_done=on_done)
 
     def report(self, lines):
         useful = [line.strip() for line in be.visible_lines(lines) if not line.startswith("Перезапуск не нужен")]
@@ -1051,6 +1593,7 @@ class MainWindow(Adw.ApplicationWindow):
     def reload_all(self):
         self.reload_state()
         self.reload_strategies()
+        self.strategies.builder.reload()
         self.reload_domains()
         self.reload_fakes()
 
@@ -1062,13 +1605,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def reload_domains(self):
         in_background(self.backend.domains, lambda items: items is not None and self.sites.set_domains(items))
+        in_background(self.backend.direct_domains, lambda items: items is not None and self.sites.set_direct_domains(items))
 
     def reload_fakes(self):
         in_background(self.backend.fakes, lambda result: result is not None and self.settings.set_fakes(*result))
 
     # --- команды
 
-    def run_job(self, args, label, root=True, on_line=None, on_done=None, testing=False):
+    def run_job(self, args, label, root=True, on_line=None, on_done=None, testing=False, input_data=None):
         if self.job is not None:
             self.toast("Дождитесь окончания текущего действия")
             self.reload_state()
@@ -1097,7 +1641,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self.finish_default(rc, lines)
             self.reload_state()
 
-        self.job = self.backend.spawn(args, root=root, on_line=line_seen, on_exit=finished)
+        self.job = self.backend.spawn(args, root=root, on_line=line_seen, on_exit=finished, input_data=input_data)
 
     def after_switch(self, rc, lines):
         if rc == 0:
@@ -1112,6 +1656,9 @@ class MainWindow(Adw.ApplicationWindow):
             self.show_failure("Не получилось", lines)
 
     def cancel_test(self):
+        if self.strategies.builder.running:
+            self.strategies.builder.cancel()
+            return
         self.backend.spawn(["test-cancel"], root=True)
         self.set_busy("Останавливаю, сейчас обход вернётся в прежнее состояние…")
 
@@ -1125,6 +1672,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.busy_reveal.set_reveal_child(busy)
         for widget in self.action_widgets:
             widget.set_sensitive(not busy)
+        self.home.telegram_connect.set_sensitive(not busy and self.state.flag("telegram_running"))
+        self.strategies.refresh_export_button(busy)
+        self.strategies.builder.refresh_save_button(busy)
         for row in self.strategies.rows.values():
             row.set_sensitive(not busy or self.job_is_test)
             row.set_activatable(not busy)
@@ -1145,12 +1695,14 @@ class MainWindow(Adw.ApplicationWindow):
         details = "\n".join(line.strip() for line in be.visible_lines(lines)[-8:]) or "Подробности в журнале действий."
         self.ask(title, details, [("ok", "Понятно", None)], None)
 
-    def ask(self, heading, body, responses, callback):
+    def ask(self, heading, body, responses, callback, *, extra_child=None):
         modern = hasattr(Adw, "AlertDialog")
         if modern:
             dialog = Adw.AlertDialog(heading=heading, body=body)
         else:
             dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+        if extra_child is not None:
+            dialog.set_extra_child(extra_child)
         for response, label, look in responses:
             dialog.add_response(response, label)
             if look == "suggested":

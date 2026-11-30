@@ -27,10 +27,17 @@ strategy_file()
 # Значения подставляются после разбиения на слова, поэтому пробелы в путях безопасны
 strategy_load()
 {
-	local file line token words
-	file="$(strategy_file "$1")"
+	strategy_load_file "$(strategy_file "$1")"
+}
+
+strategy_load_file()
+{
+	local file="$1" line token words general_game_filter=0
+	local any_tcp="" any_udp=""
+	local -a any_rules=()
+	local STRATEGY_ASSETS_DIR="${file%/*}"
 	if [ ! -f "$file" ]; then
-		err "Стратегия не найдена: $1"
+		err "Файл стратегии не найден: $file"
 		return 1
 	fi
 	game_load
@@ -42,6 +49,18 @@ strategy_load()
 			''|'#'*) continue ;;
 			PORTS_TCP=*) strategy_subst "${line#PORTS_TCP=}"; ENGINE_PORTS_TCP="$SUBST"; continue ;;
 			PORTS_UDP=*) strategy_subst "${line#PORTS_UDP=}"; ENGINE_PORTS_UDP="$SUBST"; continue ;;
+			GAME_FILTER=general) general_game_filter=1; continue ;;
+			IPSET_ANY_PORTS_TCP=*) any_tcp="${line#IPSET_ANY_PORTS_TCP=}"; continue ;;
+			IPSET_ANY_PORTS_UDP=*) any_udp="${line#IPSET_ANY_PORTS_UDP=}"; continue ;;
+			IPSET_ANY_RULE=*)
+				any_rules+=(--new)
+				read -r -a words <<< "${line#IPSET_ANY_RULE=}"
+				for token in "${words[@]}"; do
+					strategy_subst "$token"
+					any_rules+=("$SUBST")
+				done
+				continue
+				;;
 		esac
 		read -r -a words <<< "$line"
 		for token in "${words[@]}"; do
@@ -49,8 +68,83 @@ strategy_load()
 			ENGINE_ARGS+=("$SUBST")
 		done
 	done < "$file"
+	if [ "$general_game_filter" = 1 ]; then
+		strategy_add_general_game_filter || return 1
+	fi
+	if [ "${#any_rules[@]}" -ne 0 ] && [ "$(ipset_status)" = any ]; then
+		ENGINE_ARGS+=("${any_rules[@]}")
+		ENGINE_PORTS_TCP="${ENGINE_PORTS_TCP:+$ENGINE_PORTS_TCP,}$any_tcp"
+		ENGINE_PORTS_UDP="${ENGINE_PORTS_UDP:+$ENGINE_PORTS_UDP,}$any_udp"
+	fi
+	if [ -s "$LISTS_DIR/list-exclude-user.txt" ]; then
+		local -a direct_rules=(--filter-tcp='*' --filter-udp='*'
+			"--hostlist=$LISTS_DIR/list-exclude-user.txt" --new)
+		if [ -s "$RUN_DIR/direct-ipset.txt" ]; then
+			direct_rules+=(--filter-tcp='*' --filter-udp='*' --filter-l7=unknown
+				"--ipset=$RUN_DIR/direct-ipset.txt" --new)
+		fi
+		ENGINE_ARGS=("${direct_rules[@]}" "${ENGINE_ARGS[@]}")
+	fi
 	ENGINE_PORTS_TCP="$(ports_normalize "$ENGINE_PORTS_TCP")"
 	ENGINE_PORTS_UDP="$(ports_normalize "$ENGINE_PORTS_UDP")"
+}
+
+engine_refresh_direct_ips()
+{
+	local tmp source="$LISTS_DIR/list-exclude-user.txt" dest="$RUN_DIR/direct-ipset.txt"
+	if [ "${1:-}" != force ] && [ "$dest" -nt "$source" ] &&
+		[ -n "$(find "$dest" -mmin -1 -print 2>/dev/null)" ]; then
+		return 0
+	fi
+	mkdir -p "$RUN_DIR" || return 1
+	tmp="$(mktemp "$RUN_DIR/direct-ipset.XXXXXX")" || return 1
+	if python3 -I "$Z_HOME/lib/direct_domains.py" "$source" > "$tmp" &&
+		chmod 644 "$tmp" && mv -f "$tmp" "$dest"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	err "Не удалось обновить IP-адреса списка «Без обхода»."
+	return 1
+}
+
+strategy_add_general_game_filter()
+{
+	local source="$STRATEGIES_DIR/general.conf" line token words blob arg duplicate
+	local -a blobs=() rules=()
+	local tcp=0 udp=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+			--blob=ACTIVE_GAME_UDP:*|--blob=tls_clienthello_4pda_to:*|--blob=zero_64:*)
+				strategy_subst "$line"
+				blobs+=("$SUBST")
+				continue
+				;;
+			'--filter-tcp=%GameFilterTCP% '*) tcp=1 ;;
+			'--filter-udp=%GameFilterUDP% '*) udp=1 ;;
+			*) continue ;;
+		esac
+		rules+=(--new)
+		read -r -a words <<< "$line"
+		for token in "${words[@]}"; do
+			strategy_subst "$token"
+			rules+=("$SUBST")
+		done
+	done < "$source"
+	if [ "$tcp" != 1 ] || [ "$udp" != 1 ] || [ "${#blobs[@]}" != 3 ]; then
+		err "Не удалось загрузить игровой фильтр из стратегии General."
+		return 1
+	fi
+	local -a extra_blobs=()
+	for blob in "${blobs[@]}"; do
+		duplicate=0
+		for arg in "${ENGINE_ARGS[@]}"; do
+			if [ "$arg" = "$blob" ]; then duplicate=1; break; fi
+		done
+		[ "$duplicate" = 1 ] || extra_blobs+=("$blob")
+	done
+	ENGINE_ARGS=("${extra_blobs[@]}" "${ENGINE_ARGS[@]}" "${rules[@]}")
+	ENGINE_PORTS_TCP="${ENGINE_PORTS_TCP:+$ENGINE_PORTS_TCP,}$GAME_FILTER_TCP"
+	ENGINE_PORTS_UDP="${ENGINE_PORTS_UDP:+$ENGINE_PORTS_UDP,}$GAME_FILTER_UDP"
 }
 
 # результат в SUBST: в стратегии сотни значений, отдельный процесс на каждое заметно замедлил бы тесты
@@ -58,6 +152,7 @@ strategy_subst()
 {
 	SUBST="$1"
 	SUBST="${SUBST//%LISTS%/$LISTS_DIR}"
+	SUBST="${SUBST//%PROFILE%/${STRATEGY_ASSETS_DIR:-$STRATEGIES_DIR}}"
 	SUBST="${SUBST//%FAKE%/$FAKE_DIR}"
 	SUBST="${SUBST//%GameFilterTCP%/$GAME_FILTER_TCP}"
 	SUBST="${SUBST//%GameFilterUDP%/$GAME_FILTER_UDP}"
@@ -131,23 +226,32 @@ fw_down()
 nft_up()
 {
 	local tcp="{ ${ENGINE_PORTS_TCP//,/, } }" udp="{ ${ENGINE_PORTS_UDP//,/, } }" queue="queue num $QNUM bypass"
+	local tcp_out="" tcp_in="" udp_out="" udp_in=""
+	if [ -n "$ENGINE_PORTS_TCP" ]; then
+		tcp_out="tcp dport $tcp ct original packets 1-$PKT_OUT_TCP $queue
+		tcp dport $tcp tcp flags & (fin | rst) != 0 $queue"
+		tcp_in="tcp sport $tcp ct reply packets 1-$PKT_IN_TCP $queue
+		tcp sport $tcp tcp flags & (syn | ack) == (syn | ack) $queue
+		tcp sport $tcp tcp flags & (fin | rst) != 0 $queue"
+	fi
+	if [ -n "$ENGINE_PORTS_UDP" ]; then
+		udp_out="udp dport $udp ct original packets 1-$PKT_OUT_UDP $queue"
+		udp_in="udp sport $udp ct reply packets 1-$PKT_IN_UDP $queue"
+	fi
 	nft -f - <<EOF
 table inet $NFT_TABLE {
 	chain postnat {
 		type filter hook postrouting priority srcnat + 1;
 		oifname "lo" return
 		meta mark & $FWMARK != 0 return
-		tcp dport $tcp ct original packets 1-$PKT_OUT_TCP $queue
-		tcp dport $tcp tcp flags & (fin | rst) != 0 $queue
-		udp dport $udp ct original packets 1-$PKT_OUT_UDP $queue
+		$tcp_out
+		$udp_out
 	}
 	chain pre {
 		type filter hook prerouting priority filter;
 		iifname "lo" return
-		tcp sport $tcp ct reply packets 1-$PKT_IN_TCP $queue
-		tcp sport $tcp tcp flags & (syn | ack) == (syn | ack) $queue
-		tcp sport $tcp tcp flags & (fin | rst) != 0 $queue
-		udp sport $udp ct reply packets 1-$PKT_IN_UDP $queue
+		$tcp_in
+		$udp_in
 	}
 	chain predefrag {
 		type filter hook output priority -401;
@@ -181,16 +285,20 @@ ipt_up()
 		"$t" -t mangle -A POSTROUTING -j "$IPT_CHAIN_POST" || return 1
 		"$t" -t mangle -A PREROUTING -j "$IPT_CHAIN_PRE" || return 1
 		"$t" -t mangle -A "$IPT_CHAIN_POST" -o lo -j RETURN
-		"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" "${orig[@]}" "1:$PKT_OUT_TCP" "${jump[@]}" || return 1
-		"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" --tcp-flags fin fin "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" --tcp-flags rst rst "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p udp -m multiport --dports "$udp" "${orig[@]}" "1:$PKT_OUT_UDP" "${jump[@]}" || return 1
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -i lo -j RETURN
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" "${reply[@]}" "1:$PKT_IN_TCP" "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags syn,ack syn,ack "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags fin fin "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags rst rst "${jump[@]}"
-		"$t" -t mangle -A "$IPT_CHAIN_PRE" -p udp -m multiport --sports "$udp" "${reply[@]}" "1:$PKT_IN_UDP" "${jump[@]}"
+		"$t" -t mangle -A "$IPT_CHAIN_PRE" -i lo -j RETURN || return 1
+		if [ -n "$tcp" ]; then
+			"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" "${orig[@]}" "1:$PKT_OUT_TCP" "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" --tcp-flags fin fin "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p tcp -m multiport --dports "$tcp" --tcp-flags rst rst "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" "${reply[@]}" "1:$PKT_IN_TCP" "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags syn,ack syn,ack "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags fin fin "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_PRE" -p tcp -m multiport --sports "$tcp" --tcp-flags rst rst "${jump[@]}" || return 1
+		fi
+		if [ -n "$udp" ]; then
+			"$t" -t mangle -A "$IPT_CHAIN_POST" "${nomark[@]}" -p udp -m multiport --dports "$udp" "${orig[@]}" "1:$PKT_OUT_UDP" "${jump[@]}" || return 1
+			"$t" -t mangle -A "$IPT_CHAIN_PRE" -p udp -m multiport --sports "$udp" "${reply[@]}" "1:$PKT_IN_UDP" "${jump[@]}" || return 1
+		fi
 		"$t" -t raw -N "$IPT_CHAIN_POST" 2>/dev/null
 		"$t" -t raw -A OUTPUT -j "$IPT_CHAIN_POST"
 		# см. комментарий про SYN в nft_up
@@ -276,13 +384,15 @@ engine_running()
 # иначе трафик шёл бы в пустую очередь
 engine_start()
 {
-	local name="$1" attempt
+	local name="$1" file="${2:-$(strategy_file "$1")}" attempt
 	if [ ! -x "$NFQWS" ]; then
 		err "Не собран движок ($NFQWS). Запустите ./install.sh из папки репозитория."
 		return 1
 	fi
+	load_user_lists
+	engine_refresh_direct_ips || return 1
 	engine_stop
-	strategy_load "$name" || return 1
+	strategy_load_file "$file" || return 1
 	engine_base_args
 	tcp_timestamps_enable
 

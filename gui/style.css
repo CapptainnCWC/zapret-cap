@@ -98,3 +98,19 @@
   padding: 10px;
   border-radius: 10px;
 }
+.profile-transfer {
+  min-height: 28px;
+  padding: 4px 12px;
+  font-size: 0.95em;
+  font-weight: 600;
+}
+.builder-progress {
+  padding: 12px 14px 8px;
+}
+.builder-progress-label {
+  font-size: 0.95em;
+}
+.builder-log {
+  font-family: monospace;
+  font-size: 0.95em;
+}

@@ -1,5 +1,6 @@
 """Связь окна с утилитой zapret. GTK здесь нет: всю работу делает та же утилита, что и в терминале,
 а окно только запускает её команды и разбирает ответ."""
+import json
 import math
 import os
 import subprocess
@@ -60,6 +61,8 @@ class Strategy:
     def __init__(self, line, index=0):
         fields = (line.split("\t") + [""] * len(ALL_FIELDS))[: len(ALL_FIELDS) + 1]
         self.name = fields[0]
+        self.title = self.name
+        self.custom = False
         # место в списке утилиты: по нему тест выбирает стратегии, какой бы ни была сортировка в окне
         self.index = index
         numbers = [int(value) if value.strip().isdigit() else None for value in fields[1:]]
@@ -288,19 +291,21 @@ def upgrade_installed(rc, lines):
 class Job:
     """Запущенная команда. Вывод приходит построчно: тест стратегий идёт минутами, и прогресс нужен сразу."""
 
-    def __init__(self, argv, on_line, on_exit, dispatch):
+    def __init__(self, argv, on_line, on_exit, dispatch, line_limit=None, input_data=None):
         self.argv = argv
         self.on_line = on_line
         self.on_exit = on_exit
         self.dispatch = dispatch
         self.lines = []
+        self.line_limit = line_limit
+        self.input_data = input_data
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         try:
             process = subprocess.Popen(
                 self.argv,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE if self.input_data is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -310,9 +315,15 @@ class Job:
         except OSError as error:
             self.dispatch(self.on_exit, 127, [f"Не удалось запустить {self.argv[0]}: {error}"])
             return
+        if self.input_data is not None:
+            output, _ = process.communicate(self.input_data)
+            self.dispatch(self.on_exit, process.returncode, output.splitlines())
+            return
         for line in process.stdout:
             line = line.rstrip("\n")
             self.lines.append(line)
+            if self.line_limit is not None and len(self.lines) > 2 * self.line_limit:
+                del self.lines[:-self.line_limit]
             if self.on_line:
                 self.dispatch(self.on_line, line)
         self.dispatch(self.on_exit, process.wait(), self.lines)
@@ -339,13 +350,41 @@ class Backend:
     # Чтение не требует прав и вызывается из рабочего потока
 
     def state(self):
-        return State(self._read("state"))
+        state = State(self._read("state"))
+        state.values["telegram_running"] = "1" if self._read("telegram", "status").strip() == "on" else "0"
+        if any(state.get(field).startswith("auto-") for field in ("current", "running_strategy")):
+            titles = self.profile_titles()
+            for field in ("current", "running_strategy"):
+                state.values[f"{field}_title"] = titles.get(state.get(field), state.get(field))
+        return state
+
+    def telegram_link(self):
+        link = self._read("telegram", "link").strip()
+        return link if link.startswith("tg://proxy?") else ""
 
     def strategies(self):
-        return parse_strategies(self._read("list", "--tsv"))
+        items = parse_strategies(self._read("list", "--tsv"))
+        titles = self.profile_titles()
+        for item in items:
+            item.custom = item.name in titles
+            item.title = titles.get(item.name, item.name)
+        return items
+
+    def profile_titles(self):
+        return json.loads(self._read("profile", "titles") or "{}")
+
+    def export_profile(self, name):
+        return subprocess.run([self.zapret, "profile", "export", name], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=25)
+
+    def builder_status(self):
+        return json.loads(self._read("build", "--status"))
 
     def domains(self):
         return [line.strip() for line in self._read("domains").splitlines() if line.strip()]
+
+    def direct_domains(self):
+        return [line.strip() for line in self._read("direct", "list").splitlines() if line.strip()]
 
     def upgrade_check(self):
         """Есть ли новая версия приложения. Сетевой запрос без прав администратора."""
@@ -373,10 +412,11 @@ class Backend:
 
     # Команды
 
-    def spawn(self, args, root=True, on_line=None, on_exit=None):
+    def spawn(self, args, root=True, on_line=None, on_exit=None, input_data=None):
         # pkexec очищает окружение и показывает системное окно пароля. От имени root (например, в проверках) он не нужен
         prefix = ["pkexec"] if root and os.geteuid() != 0 else []
-        return Job([*prefix, self.zapret, *args], on_line, on_exit or (lambda rc, lines: None), self.dispatch)
+        return Job([*prefix, self.zapret, *args], on_line, on_exit or (lambda rc, lines: None), self.dispatch,
+                   line_limit=2000 if args and args[0] == "build" else None, input_data=input_data)
 
 
 def visible_lines(lines):
@@ -388,6 +428,47 @@ def last_message(lines, fallback=""):
     """Последняя строка для уведомления. Советы вида "выполните zapret next" в окне только мешают: там есть кнопки."""
     shown = [line for line in visible_lines(lines) if "zapret " not in line]
     return shown[-1].strip() if shown else fallback
+
+
+def builder_probe_text(event):
+    protocol = {"https": "HTTPS", "http": "HTTP", "http-case": "HTTP",
+                "dpi": "HTTPS, тест 16–20 КиБ", "media": "медиа по HTTPS",
+                "quic": "медиа по HTTP/3", "attachment": "вложение по HTTPS", "ws": "WebSocket"}
+    parts = [event["host"], event["address"], protocol.get(event["protocol"], event["protocol"])]
+    metric = event.get("metric", {})
+    if not metric:
+        return " · ".join(parts)
+    criterion = {"speed": "скорость ниже порога", "handshake": "долгое рукопожатие",
+                 "ttfb": "долгое ожидание первого байта"}
+    errors = {7: "соединение не установлено", 28: "тайм-аут", 35: "ошибка TLS",
+              56: "ошибка при получении данных", 60: "ошибка сертификата",
+              "gaierror": "не удалось разрешить имя", "timeout": "тайм-аут",
+              "TimeoutError": "тайм-аут", "ConnectionResetError": "соединение сброшено"}
+    if metric.get("ok"):
+        parts.append(criterion.get(metric.get("criterion"), "успешно"))
+    else:
+        reason = errors.get(metric.get("exit")) or errors.get(metric.get("error"))
+        parts.append(reason or "проверка не прошла")
+    if metric.get("code"):
+        parts.append(f'статус {metric["code"]}')
+    if "bytes" in metric:
+        parts.append(f'{metric["bytes"] / 1024:.1f} КиБ')
+    if metric.get("speed"):
+        parts.append(f'{metric["speed"] * 8 / 1e6:.2f} Мбит/с')
+    if metric.get("ttfb"):
+        parts.append(f'первый байт {metric["ttfb"] * 1000:.0f} мс')
+    if metric.get("gap"):
+        parts.append(f'макс. пауза {metric["gap"]:.3f} с')
+    if event.get("diagnosis"):
+        parts.append(event["diagnosis"])
+    if event.get("tls"):
+        names = {"real": "обычное имя", "without_sni": "без имени", "reference_sni": "контрольное имя",
+                 "split": "разделённый ClientHello"}
+        outcomes = {"connected": "соединение есть", "timeout": "тайм-аут", "reset": "сброс",
+                    "tls_alert": "ошибка TLS", "connection_error": "ошибка соединения"}
+        parts.append("TLS " + ", ".join(f"{names[key]} — {outcomes.get(value, value)}"
+                                        for key, value in event["tls"].items() if key in names))
+    return " · ".join(parts)
 
 
 def parse_diagnostics(lines):

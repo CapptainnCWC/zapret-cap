@@ -7,13 +7,14 @@ load_user_lists()
 {
 	[ -f "$LISTS_DIR/ipset-exclude-user.txt" ] || echo "$IPSET_PLACEHOLDER" > "$LISTS_DIR/ipset-exclude-user.txt"
 	[ -f "$LISTS_DIR/list-general-user.txt" ] || printf '# Never leave this file empty\ndomain.example.abc\n' > "$LISTS_DIR/list-general-user.txt"
-	[ -f "$LISTS_DIR/list-exclude-user.txt" ] || echo "domain.example.abc" > "$LISTS_DIR/list-exclude-user.txt"
+	[ -s "$LISTS_DIR/list-exclude-user.txt" ] || echo "domain.example.abc" > "$LISTS_DIR/list-exclude-user.txt"
 	return 0
 }
 
 # --- домены
 
 DOMAIN_LIST="$LISTS_DIR/list-general.txt"
+DIRECT_LIST="$LISTS_DIR/list-exclude-user.txt"
 
 # Приводит ввод человека к домену: "https://WWW.Example.com:8443/путь?x=1" -> example.com
 domain_normalize()
@@ -107,13 +108,14 @@ domain_add()
 		ok "$d: добавлен."
 		added=$((added + 1))
 		for exclude in "$LISTS_DIR/list-exclude.txt" "$LISTS_DIR/list-exclude-user.txt"; do
+			[ "$DOMAIN_LIST" != "$exclude" ] || continue
 			if covered="$(domain_covered_by "$d" "$exclude")"; then
 				warn "  Внимание: $covered есть в исключениях (${exclude##*/}), обход для него работать не будет."
 			fi
 		done
 	done
 	if [ "$added" -gt 0 ]; then
-		lists_notify
+		domain_changed || return 1
 		echo "Перезапуск не нужен: список применяется сам. Обновите страницу в браузере."
 	fi
 }
@@ -133,11 +135,40 @@ domain_remove()
 		fi
 		tmp="$(mktemp "$DOMAIN_LIST.XXXXXX")"
 		grep -vxF -e "$d" -e "^$d" "$DOMAIN_LIST" > "$tmp"
+		if [ "$DOMAIN_LIST" = "$DIRECT_LIST" ] && [ ! -s "$tmp" ]; then
+			echo domain.example.abc > "$tmp"
+		fi
 		chmod 644 "$tmp"
 		mv -f "$tmp" "$DOMAIN_LIST"
 		ok "$d: удалён."
 	done
+	domain_changed
+}
+
+domain_changed()
+{
+	if [ "$DOMAIN_LIST" = "$DIRECT_LIST" ] && engine_running; then
+		engine_refresh_direct_ips force || return 1
+	fi
 	lists_notify
+}
+
+direct_list()
+{
+	if [ -f "$DIRECT_LIST" ]; then
+		grep -vEx '[[:space:]]*(#.*|domain\.example\.abc|)' "$DIRECT_LIST" || true
+	fi
+}
+
+direct_edit()
+{
+	local action="${1:-}" DOMAIN_LIST="$DIRECT_LIST"
+	[ "$#" -gt 0 ] && shift
+	case "$action" in
+		add) domain_add "$@" ;;
+		remove) domain_remove "$@" ;;
+		*) err "Использование: zapret direct list|add|remove"; return 1 ;;
+	esac
 }
 
 domain_list()
@@ -182,6 +213,20 @@ ipset_set()
 			;;
 	esac
 	chmod 644 "$list"
+	ipset_notify "$status"
+}
+
+ipset_notify()
+{
+	local before="$1" after current
+	after="$(ipset_status)"
+	if [ "$before" != "$after" ] && { [ "$before" = any ] || [ "$after" = any ]; } && engine_running; then
+		current="$(state_get running_strategy)"
+		if grep -q '^IPSET_ANY_RULE=' -- "$(strategy_file "$current")"; then
+			service_apply "$current"
+			return $?
+		fi
+	fi
 	lists_notify
 }
 
@@ -204,14 +249,15 @@ ipset_cli()
 
 ipset_update()
 {
-	local tmp list="$LISTS_DIR/ipset-all.txt"
+	local tmp list="$LISTS_DIR/ipset-all.txt" before
+	before="$(ipset_status)"
 	tmp="$(mktemp "$list.XXXXXX")"
 	echo "Обновляю ipset-all..."
 	if curl -L -f -sS -m 60 -o "$tmp" "$GITHUB_FLOWSEAL_RAW/ipset-service.txt" && [ -s "$tmp" ]; then
 		chmod 644 "$tmp"
 		tr -d '\r' < "$tmp" > "$list"
 		rm -f "$tmp"
-		lists_notify
+		ipset_notify "$before" || return 1
 		ok "Готово. IPSet: $(ipset_status), записей: $(grep -c . "$list")."
 	else
 		rm -f "$tmp"

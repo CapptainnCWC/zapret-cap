@@ -19,3 +19,8 @@ core/binaries/my/
 
 .vscode/
 __pycache__/
+
+# Профили и отчёты сборщика, созданные на конкретной сети
+/utils/builder/
+/strategies/auto-*.conf
+/lists/auto-*.txt

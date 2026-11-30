@@ -5,6 +5,7 @@ import glob
 import os
 import sys
 import traceback
+from unittest.mock import patch
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if not os.environ.get("ZAPRET_HOME"):
@@ -118,10 +119,11 @@ def scenario():
     yield from shot(window, "04-home-on-light")
 
     print("Смена и выключение", flush=True)
-    window.home.on_next()
+    another = next(name for name in window.strategies.names if name != "general")
+    window.strategies.apply(another)
     yield 0.2
     yield idle(window)
-    check("следующая стратегия переключается", state(window).get("running_strategy") not in ("", "general"))
+    check("выбранная стратегия включается", state(window).get("running_strategy") == another)
     window.home.power.emit("clicked")
     yield 0.2
     yield idle(window)
@@ -129,9 +131,40 @@ def scenario():
     check("кнопка выключает обход", not state(window).running)
     check("главная показывает выключенное состояние", window.home.hero.has_css_class("hero-off"))
 
+    print("Ярлыки запуска на главной", flush=True)
+    page = window.strategies
+    with patch.object(window, "run_job") as job:
+        page.builder.worker_count.set_selected(2)
+        window.home.auto_row.emit("activated")
+        check("ярлык открывает стратегии", window.stack.get_visible_child_name() == "strategies")
+        check("ярлык запускает тот же подбор с выбранным числом кандидатов",
+              job.call_args.args[0] == ["build", "--defer-save", "--workers", "4"])
+        job.call_args.kwargs["on_done"](130, [])
+        page.builder.worker_count.set_selected(1)
+        page.kind.set_selected(1)
+        page.scope.set_selected(1)
+        window.show_page("home")
+        window.home.test_row.emit("activated")
+        check("ярлык полной проверки открывает стратегии", window.stack.get_visible_child_name() == "strategies")
+        check("ярлык запускает полный режим для всех стратегий", job.call_args.args[0] == ["test", "full", "all", "--machine"])
+        check("фильтры отображают полный режим для всех стратегий",
+              page.kind.get_selected() == 0 and page.scope.get_selected() == 0)
+        job.call_args.kwargs["on_done"](130, [])
+
     print("Проверка выбранных стратегий: сайты, замирание и видео", flush=True)
     window.show_page("strategies")
-    page = window.strategies
+    with patch.object(window, "run_job") as build_job, patch.object(window.backend, "spawn") as spawn:
+        panel = page.builder
+        panel.start.emit("clicked")
+        check("кнопка сборщика запускает zapret build", build_job.call_args.args[0] == ["build", "--defer-save"])
+        event = build_job.call_args.kwargs["on_line"]
+        event('@target {"label": "YouTube"}')
+        event('@stage {"name": "quic"}')
+        event('@progress {"index": 1, "total": 2}')
+        check("сборщик показывает прогресс кандидата", panel.progress.get_fraction() == 0.5)
+        panel.cancel()
+        check("сборщик запрашивает остановку", spawn.call_args.args[0] == ["build", "--cancel"])
+        build_job.call_args.kwargs["on_done"](130, ["Подбор остановлен."])
     check("по умолчанию проверяется всё сразу", page.kind.get_selected() == 0)
     check("есть отдельная проверка видео", [kind for kind, _, _ in app.TEST_KINDS] == ["full", "standard", "dpi", "video"])
     page.scope.set_selected(1)
@@ -347,6 +380,14 @@ def scenario():
         answer(window, "ok")
     yield 0.5
     yield from shot(window, "08-settings-light")
+
+    window.show_page("home")
+    with patch.object(window, "run_job") as run_h3:
+        window.home.h3_button.emit("clicked")
+        check("кнопка HTTP/3 запускает диагностику без повышения прав",
+              run_h3.call_args.args[0] == ["test", "h3"] and run_h3.call_args.kwargs["root"] is False)
+        run_h3.call_args.kwargs["on_done"](0, ["HTTP/3 · 8388608 байт"])
+        check("результат HTTP/3 показан в окне", window.home.h3_row.get_subtitle() == "HTTP/3 · 8388608 байт")
 
     print("Помощь", flush=True)
     window.show_page("diagnostics")
