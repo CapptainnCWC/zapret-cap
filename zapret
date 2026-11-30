@@ -133,7 +133,7 @@ case "$command" in
 		;;
 esac
 prepare_dirs
-load_user_lists
+load_user_lists || exit 1
 
 case "$command" in
 	menu) menu_main ;;

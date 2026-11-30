@@ -7,14 +7,36 @@ load_user_lists()
 {
 	[ -f "$LISTS_DIR/ipset-exclude-user.txt" ] || echo "$IPSET_PLACEHOLDER" > "$LISTS_DIR/ipset-exclude-user.txt"
 	[ -f "$LISTS_DIR/list-general-user.txt" ] || printf '# Never leave this file empty\ndomain.example.abc\n' > "$LISTS_DIR/list-general-user.txt"
-	[ -s "$LISTS_DIR/list-exclude-user.txt" ] || echo "domain.example.abc" > "$LISTS_DIR/list-exclude-user.txt"
-	return 0
+	seed_direct_list
 }
 
 # --- домены
 
 DOMAIN_LIST="$LISTS_DIR/list-general.txt"
 DIRECT_LIST="$LISTS_DIR/list-exclude-user.txt"
+DIRECT_DEFAULTS="$LISTS_DIR/list-direct-default.txt"
+DIRECT_SEEDED='# Direct defaults added'
+
+direct_defaults_pending()
+{
+	[ -s "$DIRECT_DEFAULTS" ] && ! grep -qxF -- "$DIRECT_SEEDED" "$DIRECT_LIST" 2>/dev/null
+}
+
+seed_direct_list()
+{
+	local tmp
+	if ! direct_defaults_pending; then
+		[ -s "$DIRECT_LIST" ] || echo domain.example.abc > "$DIRECT_LIST"
+		return $?
+	fi
+	tmp="$(mktemp "$DIRECT_LIST.XXXXXX")" || return 1
+	if { printf '%s\ndomain.example.abc\n' "$DIRECT_SEEDED" && direct_list; } > "$tmp" &&
+		chmod 644 "$tmp" && mv -f "$tmp" "$DIRECT_LIST"; then
+		return 0
+	fi
+	rm -f -- "$tmp"
+	return 1
+}
 
 # Приводит ввод человека к домену: "https://WWW.Example.com:8443/путь?x=1" -> example.com
 domain_normalize()
@@ -155,9 +177,13 @@ domain_changed()
 
 direct_list()
 {
-	if [ -f "$DIRECT_LIST" ]; then
-		grep -vEx '[[:space:]]*(#.*|domain\.example\.abc|)' "$DIRECT_LIST" || true
+	local -a sources=()
+	[ ! -f "$DIRECT_LIST" ] || sources+=("$DIRECT_LIST")
+	if direct_defaults_pending; then
+		sources+=("$DIRECT_DEFAULTS")
 	fi
+	[ "${#sources[@]}" -ne 0 ] || return 0
+	awk '!/^[[:space:]]*(#.*|domain\.example\.abc|)$/ && !seen[$0]++' "${sources[@]}"
 }
 
 direct_edit()

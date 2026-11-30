@@ -1056,10 +1056,19 @@ class SitesPage:
         add.add(entry_box)
         box.append(add)
 
-        self.direct_group = Adw.PreferencesGroup(
-            title="Без обхода",
-            description="Домены и их поддомены идут напрямую при любом профиле и режиме IPSet.",
+        self.direct_row = link_row("Без обхода", "", "network-workgroup-symbolic", self.open_direct_window)
+        direct_section = Adw.PreferencesGroup()
+        direct_section.add(self.direct_row)
+        box.append(direct_section)
+
+        self.direct_window = Adw.Window(
+            transient_for=win, modal=True, hide_on_close=True, title="Без обхода",
+            default_width=580, default_height=560,
         )
+        direct_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        direct_content.append(Adw.HeaderBar())
+        direct_controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12,
+                                  margin_start=16, margin_end=16)
         direct_box = Gtk.Box(spacing=8)
         self.direct_entry = Gtk.Entry(hexpand=True, placeholder_text="Домен или ссылка")
         self.direct_entry.connect("activate", lambda _: self.on_add(direct=True))
@@ -1068,8 +1077,19 @@ class SitesPage:
         win.action_widgets.append(direct_add)
         direct_box.append(self.direct_entry)
         direct_box.append(direct_add)
-        self.direct_group.add(direct_box)
-        box.append(self.direct_group)
+        self.direct_search = Gtk.SearchEntry(placeholder_text="Найти домен")
+        self.direct_search.connect("search-changed", lambda _: self.apply_filter(direct=True))
+        direct_controls.append(direct_box)
+        direct_controls.append(self.direct_search)
+        direct_content.append(direct_controls)
+        direct_scroll, direct_list = page_container()
+        self.direct_group = Adw.PreferencesGroup(
+            description="Домены и их поддомены идут напрямую при любом профиле и режиме IPSet.",
+        )
+        direct_list.append(self.direct_group)
+        direct_content.append(direct_scroll)
+        self.direct_overlay = Adw.ToastOverlay(child=direct_content)
+        self.direct_window.set_content(self.direct_overlay)
 
         self.search = Gtk.SearchEntry(placeholder_text="Поиск по списку")
         self.search.connect("search-changed", lambda _: self.apply_filter())
@@ -1083,8 +1103,11 @@ class SitesPage:
         self.set_domain_rows(self.list_group, self.rows, domains)
 
     def set_direct_domains(self, domains):
-        self.direct_group.set_title(f"Без обхода · {len(domains)}")
-        self.set_domain_rows(self.direct_group, self.direct_rows, domains, direct=True)
+        self.direct_row.set_subtitle(f"Доменов в списке: {len(domains)}")
+        self.set_domain_rows(self.direct_group, self.direct_rows, sorted(domains), direct=True)
+
+    def open_direct_window(self):
+        self.direct_window.present()
 
     def set_domain_rows(self, group, rows, domains, direct=False):
         for row in rows.values():
@@ -1100,13 +1123,13 @@ class SitesPage:
             row.add_suffix(remove)
             rows[domain] = row
             group.add(row)
-        self.apply_filter()
+        self.apply_filter(direct=direct)
 
-    def apply_filter(self):
-        needle = self.search.get_text().strip().lower()
-        for rows in (self.rows, self.direct_rows):
-            for domain, row in rows.items():
-                row.set_visible(needle in domain)
+    def apply_filter(self, direct=False):
+        search, rows = (self.direct_search, self.direct_rows) if direct else (self.search, self.rows)
+        needle = search.get_text().strip().lower()
+        for domain, row in rows.items():
+            row.set_visible(needle in domain)
 
     def on_add(self, direct=False):
         entry = self.direct_entry if direct else self.entry
@@ -1116,7 +1139,7 @@ class SitesPage:
             return
 
         def on_done(rc, lines):
-            self.report(lines)
+            self.report(lines, direct=direct)
             if not any(line.endswith("не похоже на домен.") or "IP-адрес" in line for line in lines):
                 entry.set_text("")
             self.win.reload_domains()
@@ -1131,19 +1154,24 @@ class SitesPage:
              else "Обход для этого сайта перестанет работать."),
             [("cancel", "Отмена", None), ("remove", "Убрать", "destructive")],
             lambda answer: answer == "remove" and self.remove(domain, direct=direct),
+            parent=self.direct_window if direct else None,
         )
 
     def remove(self, domain, direct=False):
         def on_done(rc, lines):
-            self.report(lines)
+            self.report(lines, direct=direct)
             self.win.reload_domains()
 
         args = ["direct", "remove"] if direct else ["remove"]
         self.win.run_job([*args, domain.lstrip("^")], "Убираю сайт…", on_done=on_done)
 
-    def report(self, lines):
+    def report(self, lines, direct=False):
         useful = [line.strip() for line in be.visible_lines(lines) if not line.startswith("Перезапуск не нужен")]
-        self.win.toast(" ".join(useful) or "Готово")
+        message = " ".join(useful) or "Готово"
+        if direct and self.direct_window.get_visible():
+            self.direct_overlay.add_toast(Adw.Toast(title=GLib.markup_escape_text(message)))
+        else:
+            self.win.toast(message)
 
 
 class SettingsPage:
@@ -1673,6 +1701,7 @@ class MainWindow(Adw.ApplicationWindow):
         for widget in self.action_widgets:
             widget.set_sensitive(not busy)
         self.home.telegram_connect.set_sensitive(not busy and self.state.flag("telegram_running"))
+        self.sites.direct_group.set_sensitive(not busy)
         self.strategies.refresh_export_button(busy)
         self.strategies.builder.refresh_save_button(busy)
         for row in self.strategies.rows.values():
@@ -1695,12 +1724,13 @@ class MainWindow(Adw.ApplicationWindow):
         details = "\n".join(line.strip() for line in be.visible_lines(lines)[-8:]) or "Подробности в журнале действий."
         self.ask(title, details, [("ok", "Понятно", None)], None)
 
-    def ask(self, heading, body, responses, callback, *, extra_child=None):
+    def ask(self, heading, body, responses, callback, *, extra_child=None, parent=None):
+        parent = self if parent is None else parent
         modern = hasattr(Adw, "AlertDialog")
         if modern:
             dialog = Adw.AlertDialog(heading=heading, body=body)
         else:
-            dialog = Adw.MessageDialog(transient_for=self, heading=heading, body=body)
+            dialog = Adw.MessageDialog(transient_for=parent, heading=heading, body=body)
         if extra_child is not None:
             dialog.set_extra_child(extra_child)
         for response, label, look in responses:
@@ -1714,7 +1744,7 @@ class MainWindow(Adw.ApplicationWindow):
         if callback:
             dialog.connect("response", lambda _d, answer: callback(answer))
         if modern:
-            dialog.present(self)
+            dialog.present(parent)
         else:
             dialog.present()
         self.last_dialog = dialog

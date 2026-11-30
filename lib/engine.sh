@@ -389,7 +389,7 @@ engine_start()
 		err "Не собран движок ($NFQWS). Запустите ./install.sh из папки репозитория."
 		return 1
 	fi
-	load_user_lists
+	load_user_lists || return 1
 	engine_refresh_direct_ips || return 1
 	engine_stop
 	strategy_load_file "$file" || return 1
