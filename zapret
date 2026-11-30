@@ -19,6 +19,7 @@ zapret cap $(cap_version) - обход блокировок на основе za
   zapret gui                   открыть окно приложения
   zapret status                что сейчас работает
   zapret telegram start|stop|status|link|check
+  zapret telegram autostart on|off|status
 
 Стратегии:
   zapret list                  список стратегий с результатами последнего теста
@@ -86,8 +87,8 @@ case "$command" in
 		;;
 	telegram)
 		case "${1:-}" in
-			start|stop|status|link|check) exec python3 -I "$Z_HOME/lib/telegram_proxy.py" "$@" ;;
-			*) err "Укажите start, stop, status, link или check."; exit 2 ;;
+			start|stop|status|link|check|autostart) exec python3 -I "$Z_HOME/lib/telegram_proxy.py" "$@" ;;
+			*) err "Укажите start, stop, status, link, check или autostart."; exit 2 ;;
 		esac
 		;;
 	test)

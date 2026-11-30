@@ -161,6 +161,13 @@ class HomePage:
             self.telegram_row.add_suffix(button)
             win.action_widgets.append(button)
         telegram.add(self.telegram_row)
+        autostart_row = action_row("Автозапуск прокси", "Запускать при входе в систему")
+        self.telegram_autostart = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.telegram_autostart.connect("notify::active", lambda switch, _: self.on_telegram_autostart(switch.get_active()))
+        autostart_row.add_suffix(self.telegram_autostart)
+        autostart_row.set_activatable_widget(self.telegram_autostart)
+        win.action_widgets.append(self.telegram_autostart)
+        telegram.add(autostart_row)
         box.append(telegram)
 
         actions = Adw.PreferencesGroup()
@@ -199,6 +206,8 @@ class HomePage:
         self.telegram_power.set_label("Выключить" if telegram_running else "Включить")
         self.telegram_connect.set_sensitive(telegram_running and self.win.job is None)
         self.telegram_row.set_subtitle("Включён" if telegram_running else "Выключен")
+        if self.win.job is None:
+            self.telegram_autostart.set_active(state.flag("telegram_autostart"))
         version, flowseal = state.get("version"), state.get("flowseal")
         if version:
             self.version_row.set_title(GLib.markup_escape_text(f"Zapret Cap {version}"))
@@ -244,6 +253,11 @@ class HomePage:
         except GLib.Error:
             self.widget.get_clipboard().set(link)
             self.win.toast("Ссылка прокси скопирована. Откройте её в Telegram.")
+
+    def on_telegram_autostart(self, active):
+        if active != self.win.state.flag("telegram_autostart"):
+            self.win.run_job(["telegram", "autostart", "on" if active else "off"],
+                             "Меняю автозапуск прокси Telegram…", root=False)
 
     def on_telegram_check(self, rc, lines):
         if rc:

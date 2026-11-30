@@ -352,6 +352,7 @@ class Backend:
     def state(self):
         state = State(self._read("state"))
         state.values["telegram_running"] = "1" if self._read("telegram", "status").strip() == "on" else "0"
+        state.values["telegram_autostart"] = "1" if self._read("telegram", "autostart", "status").strip() == "on" else "0"
         if any(state.get(field).startswith("auto-") for field in ("current", "running_strategy")):
             titles = self.profile_titles()
             for field in ("current", "running_strategy"):

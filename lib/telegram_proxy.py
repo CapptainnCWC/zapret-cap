@@ -1,6 +1,7 @@
 """User-local Flowseal proxy and end-to-end MTProto diagnostics."""
 import argparse
 import asyncio
+from configparser import ConfigParser, Error as ConfigError
 from contextlib import suppress
 import errno
 import fcntl
@@ -15,6 +16,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -24,6 +26,7 @@ PORT = 1444
 ROUTES = (2, -2, 4, -4)
 CHECK_TIMEOUT = 15
 START_TIMEOUT = 8
+AUTOSTART_DESKTOP = "org.zapretcap.ZapretCap.Telegram.desktop"
 
 
 def directory(variable, default):
@@ -37,6 +40,48 @@ def state_dir():
 def runtime_dir():
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     return Path(runtime) / "zapret-cap" / "telegram" if runtime else state_dir()
+
+
+def autostart_path():
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config / "autostart" / AUTOSTART_DESKTOP
+
+
+def autostart_enabled():
+    entry = ConfigParser(interpolation=None)
+    if not entry.read(autostart_path(), encoding="utf-8"):
+        return False
+    return (not entry.getboolean("Desktop Entry", "Hidden", fallback=False)
+            and entry.getboolean("Desktop Entry", "X-GNOME-Autostart-enabled", fallback=True))
+
+
+def desktop_value(value):
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def set_autostart(enabled):
+    target = autostart_path()
+    if not enabled:
+        target.unlink(missing_ok=True)
+        return
+    executable = str(Path(__file__).resolve().parents[1] / "zapret")
+    # Exec has its own quoting in addition to the desktop entry's value escaping.
+    argument = "".join("\\" + char if char in '\\"$`' else char for char in executable.replace("%", "%%"))
+    command = desktop_value(f'"{argument}" telegram start')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=target.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write("[Desktop Entry]\n"
+                         "Type=Application\n"
+                         "Name=Zapret Cap — Telegram Proxy\n"
+                         f"Exec={command}\n"
+                         f"TryExec={desktop_value(executable)}\n"
+                         "Terminal=false\n")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def prepare_directory(path):
@@ -272,9 +317,16 @@ async def check():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("start", "stop", "status", "link", "check", "serve"))
-    parser.add_argument("ready_fd", nargs="?", type=int)
+    parser.add_argument("command", choices=("start", "stop", "status", "link", "check", "autostart", "serve"))
+    parser.add_argument("argument", nargs="?")
     args = parser.parse_args()
+    if args.command == "serve":
+        try:
+            ready_fd = int(args.argument)
+        except (ValueError, TypeError):
+            parser.error("serve requires a startup pipe")
+    elif args.command == "autostart" and args.argument not in ("on", "off", "status"):
+        parser.error("Укажите: telegram autostart on|off|status.")
     # The upstream INFO log includes the local proxy key.
     logging.disable(logging.CRITICAL)
     try:
@@ -290,17 +342,22 @@ def main():
             print(connection_link())
         elif args.command == "check":
             return asyncio.run(check())
+        elif args.command == "autostart":
+            if args.argument == "status":
+                print("on" if autostart_enabled() else "off")
+            else:
+                enabled = args.argument == "on"
+                set_autostart(enabled)
+                print("Автозапуск прокси Telegram включён." if enabled else "Автозапуск прокси Telegram выключен.")
         else:
-            if args.ready_fd is None:
-                parser.error("serve requires a startup pipe")
-            asyncio.run(serve(args.ready_fd))
-    except (OSError, RuntimeError, ValueError) as error:
+            asyncio.run(serve(ready_fd))
+    except (OSError, RuntimeError, ValueError, ConfigError) as error:
         message = str(error)
         if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
             message = f"Локальный порт прокси Telegram {PORT} занят."
         if args.command == "serve":
             with suppress(OSError):
-                os.write(args.ready_fd, message.encode())
+                os.write(ready_fd, message.encode())
         else:
             print(message, file=sys.stderr)
         return 1
