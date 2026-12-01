@@ -93,6 +93,9 @@ class IsolatedWorkers:
             worker.run_dir = directory / "run"
             worker.state_dir.mkdir()
             worker.run_dir.mkdir()
+            payload = self.runtime.work / "payload"
+            if payload.is_file():
+                (directory / "payload").hardlink_to(payload)
             worker.qlogs = None
             self.lanes.append(worker)
         return self.lanes

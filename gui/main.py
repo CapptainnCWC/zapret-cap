@@ -385,6 +385,7 @@ class BuilderPanel:
         self.widget.add(self.preset_row)
         self.preset_row.set_visible(False)
         self.worker_count = Adw.ComboRow(title="Кандидатов одновременно",
+                                         subtitle="Освободившийся исполнитель сразу берёт следующий вариант",
                                          model=Gtk.StringList.new(["1 · последовательно", "2", "4"]))
         self.worker_count.set_selected(1)
         self.widget.add(self.worker_count)
@@ -606,18 +607,28 @@ class BuilderPanel:
                 self.progress.set_fraction(event["index"] / event["total"])
             elif kind == "@fallback_winner":
                 line = f'IPSet «Все» · {event["transport"].upper()} · {event["source"]} · успешных доменов {event["passed"]}'
+            elif kind == "@cooldown":
+                line = f'Контрольный сервер не отвечает · повторная проверка сети через {event["seconds"]} с'
+                self.progress_label.set_label(line)
+            elif kind == "@control_restored":
+                line = f'Сеть снова отвечает · повторяю запрос к {event["host"]}'
+                self.progress_label.set_label(line)
             elif kind == "@candidate_result":
                 if event["ok"]:
-                    outcome = f'прошёл проверку · {event["completed"]} проб стабильности'
+                    outcome = f'прошёл проверяемые цели · {event["completed"]} проб'
                 elif event.get("host"):
                     outcome = "отклонён · " + be.builder_probe_text(event)
+                elif event.get("unassessed"):
+                    outcome = "нет пригодных замеров"
                 else:
                     outcome = ("недостаточно адресов для проверки" if event["started"]
                                else "движок не запустил профиль")
+                if event.get("unassessed"):
+                    outcome += " · замирание не оценено на " + ", ".join(event["unassessed"])
                 line = f'Кандидат {event["index"]} · {outcome}'
             elif kind == "@screen":
                 if event["status"] == "ready":
-                    line = f'Изолированный отбор · {event["workers"]} одновременно'
+                    line = f'Проверка кандидатов · {event["workers"]} одновременно'
                     self.progress_label.set_label(line)
                 elif event["status"] == "fallback":
                     line = "Изолированный отбор недоступен. Продолжаю последовательно."

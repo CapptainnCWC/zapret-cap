@@ -25,6 +25,8 @@ CONNECT = 5
 MAX_GAP = 2
 DPI_BYTES = 65536
 MEDIA_BYTES = 8 * 1024 * 1024
+DISCORD_GIF_MIN_BYTES = 200 * 1024
+DISCORD_GIF_MAX_BYTES = 512 * 1024
 
 
 def resolve(hosts):
@@ -159,6 +161,21 @@ def parse_response_headers(raw):
     return {}
 
 
+def gif_body_check(headers, size, code):
+    mime = headers.get("Content-Type", "").strip().lower()
+    encoding = headers.get("Content-Encoding", "identity").strip().lower()
+    if code != 200 or mime != "image/gif" or encoding != "identity":
+        return "invalid_gif_response"
+    expected = headers.get("Content-Length", "").strip()
+    if not expected.isdecimal() and (
+        expected or headers.get("Transfer-Encoding", "").strip().lower() != "chunked"
+    ):
+        return "missing_gif_length"
+    if size < DISCORD_GIF_MIN_BYTES or (expected and int(expected) != size):
+        return "incomplete_gif"
+    return None
+
+
 def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_file=None):
     ip = ipaddress.ip_address(address)
     fixed = f"[{ip}]" if ip.version == 6 else str(ip)
@@ -175,6 +192,9 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
         argv += ["--cacert", ca_file]
     if kind == "dpi":
         argv += ["--range", f"0-{DPI_BYTES - 1}", "--data-binary", f"@{work}/payload"]
+    gif = kind == "discord-gif"
+    if gif:
+        argv += ["--header", "Accept-Encoding: identity", "--max-filesize", str(DISCORD_GIF_MAX_BYTES)]
     if media is not None:
         start = secrets.randbelow(media["filesize"] - MEDIA_BYTES + 1)
         last_byte = start + MEDIA_BYTES - 1
@@ -194,13 +214,16 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
     # A file for headers/metrics keeps curl from blocking on a full secondary pipe.
     with tempfile.TemporaryFile() as stats, tempfile.TemporaryFile() as headers, tempfile.TemporaryFile() as config:
         descriptors = ()
+        if private_url is not None or gif:
+            descriptors = (headers.fileno(),)
+            argv[2:2] = ["--dump-header", f"/proc/self/fd/{headers.fileno()}"]
         if private_url is not None:
             if any(ord(character) < 32 for character in private_url):
                 raise ValueError("invalid media URL")
             config.write(f"url = {json.dumps(private_url, ensure_ascii=False)}\n".encode())
             config.seek(0)
-            descriptors = (headers.fileno(), config.fileno())
-            argv[2:2] = ["--dump-header", f"/proc/self/fd/{headers.fileno()}", "--config", f"/proc/self/fd/{config.fileno()}"]
+            descriptors += (config.fileno(),)
+            argv[2:2] = ["--config", f"/proc/self/fd/{config.fileno()}"]
         with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stats, pass_fds=descriptors) as process:
             last = None
             with selectors.DefaultSelector() as selector:
@@ -221,14 +244,20 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
                         gap = max(gap, now - last)
                     last = now
                     size += len(chunk)
+                    if gif and size > DISCORD_GIF_MAX_BYTES:
+                        process.kill()
+                        break
                 else:
                     process.kill()
             rc = process.wait()
         stats.seek(0)
         output = stats.read().decode().split()
         headers.seek(0)
-        media_headers = parse_response_headers(headers.read(65536)) if media is not None or attachment else None
+        media_headers = parse_response_headers(headers.read(65536)) if descriptors else None
     result = {"ok": False, "exit": rc, "bytes": size, "gap": round(gap, 3)}
+    if gif and (rc == 63 or size > DISCORD_GIF_MAX_BYTES):
+        result["error"] = "gif_too_large"
+        return result
     if len(output) >= 6:
         code, connect, handshake, ttfb, upload, speed = map(float, output[:6])
         if len(output) == 8:
@@ -242,6 +271,11 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
         if attachment:
             mime = media_headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             status = code == 200 and size > 0 and bool(mime) and mime != "text/html"
+        if gif:
+            error = gif_body_check(media_headers, size, code)
+            if error:
+                result["error"] = error
+            status = error is None
         if media is not None:
             mime = media_headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             expected = f'bytes {start}-{last_byte}/{media["filesize"]}'

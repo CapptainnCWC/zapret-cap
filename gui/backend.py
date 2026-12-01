@@ -434,7 +434,8 @@ def last_message(lines, fallback=""):
 def builder_probe_text(event):
     protocol = {"https": "HTTPS", "http": "HTTP", "http-case": "HTTP",
                 "dpi": "HTTPS, тест 16–20 КиБ", "media": "медиа по HTTPS",
-                "quic": "медиа по HTTP/3", "attachment": "вложение по HTTPS", "ws": "WebSocket"}
+                "quic": "медиа по HTTP/3", "attachment": "вложение по HTTPS",
+                "discord-gif": "загрузка GIF", "ws": "WebSocket"}
     parts = [event["host"], event["address"], protocol.get(event["protocol"], event["protocol"])]
     metric = event.get("metric", {})
     if not metric:
@@ -444,11 +445,16 @@ def builder_probe_text(event):
     errors = {7: "соединение не установлено", 28: "тайм-аут", 35: "ошибка TLS",
               56: "ошибка при получении данных", 60: "ошибка сертификата",
               "gaierror": "не удалось разрешить имя", "timeout": "тайм-аут",
-              "TimeoutError": "тайм-аут", "ConnectionResetError": "соединение сброшено"}
+              "TimeoutError": "тайм-аут", "ConnectionResetError": "соединение сброшено",
+              "gif_too_large": "GIF превышает 512 КиБ", "invalid_gif_response": "сервер не вернул GIF",
+              "missing_gif_length": "не удалось определить конец загрузки GIF", "incomplete_gif": "GIF скачан не целиком"}
     if metric.get("ok"):
         parts.append(criterion.get(metric.get("criterion"), "успешно"))
     else:
-        reason = errors.get(metric.get("exit")) or errors.get(metric.get("error"))
+        diagnosis = {"target_response": "неподходящий HTTP-ответ", "freeze": "замирание на 16–20 КиБ",
+                     "target_timeout": "передача не началась, замирание не подтверждено",
+                     "target_no_data": "передача повторно не началась"}
+        reason = diagnosis.get(metric.get("criterion")) or errors.get(metric.get("exit")) or errors.get(metric.get("error"))
         parts.append(reason or "проверка не прошла")
     if metric.get("code"):
         parts.append(f'статус {metric["code"]}')

@@ -1,5 +1,4 @@
 """Run comparisons against the disposable origin in builder-parallel-netns.sh."""
-from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import sys
@@ -44,7 +43,9 @@ group = builder.HTTP_PHASE
 samples = [["origin.builder.test", ip, "/probe", "http"] for ip in ("192.0.2.2", "203.0.113.2")]
 catalogue = [("http_hostcase:spell=host",), ("http_hostcase:spell=hOsT",), ("http_domcase",), ("pktmod:ip_id=zero",)] * 2
 coordinator = builder.Builder(runtime, state_dir / "session.json", directory / "reports")
-coordinator.state = {"id": "fixture", "groups": {group: {"domains": ["origin.builder.test"], "baseline": [], "endpoints": samples}}}
+data = {"domains": ["origin.builder.test"], "endpoints": samples,
+        "baseline": [{"endpoint": endpoint, "metric": {}} for endpoint in samples]}
+coordinator.state = {"id": "fixture", "groups": {group: data}}
 coordinator.report.mkdir(parents=True)
 
 with coordinator.screening_lanes(group, samples) as disabled:
@@ -54,7 +55,7 @@ for width in (2, 4):
     coordinator.candidate_workers = width
     started = monotonic()
     passed = {}
-    with coordinator.screening_lanes(group, samples) as lanes, ThreadPoolExecutor(max_workers=width) as pool:
+    with coordinator.screening_lanes(group, samples) as lanes:
         assert len(lanes) == width
         coordinator.trial({group: ("drop",)}, runtime=lanes[0])
         coordinator.trial({group: catalogue[0]}, runtime=lanes[1])
@@ -64,9 +65,8 @@ for width in (2, 4):
         assert lanes[1].probe(samples[0])["ok"], "a different lane intercepted the control request"
         for lane in lanes[:2]:
             lane.engine("pause")
-        for start in range(0, len(catalogue), width):
-            batch = list(enumerate(catalogue[start:start + width], start))
-            passed.update(coordinator.screen_batch(pool, lanes, group, {}, batch, samples))
+        for result in coordinator.rolling_trials(lanes, iter(enumerate(catalogue)), group, data, {}, len(catalogue)):
+            passed[result["index"]] = result["ok"]
     elapsed = monotonic() - started
     disputed = sum(not result for result in passed.values())
     assert disputed == 0, passed

@@ -1,6 +1,6 @@
 """Persistent TCP configuration search for Zapret Cap on Linux."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 import contextlib
 import datetime
 import fcntl
@@ -38,13 +38,14 @@ HTTP_PHASE = "user-http"
 VIDEOS = ("aqz-KE-bpKQ", "YE7VzlLtp-4", "eRsGyueVLvQ")
 LABELS = {"youtube": "YouTube", QUIC_PHASE: "YouTube · HTTP/3", "discord": "Discord", "dpi": "Тест 16–20 КБ", "user": "Пользовательские домены", HTTP_PHASE: "Пользовательские домены · HTTP"}
 CATALOG_VERSION = 4
-PROBE_REVISION = 4
+PROBE_REVISION = 6
 QUICK = 3
 STABLE = 10
 FINAL_CYCLES = 2
 BROWSER_RUNS = 3
 BROWSER_MODES = ("tcp", "quic", "standard")
 COOLDOWN = 12
+DPI_UNASSESSABLE = {"target_response", "target_no_data"}
 MIN_MEDIA_LIFETIME = 600
 SYN_METHODS = {"syndata", "wsize", "wssize", "synack_split"}
 REFERENCE = ("speed.cloudflare.com", "/__down?bytes=8388608", "reference")
@@ -61,7 +62,9 @@ YOUTUBE_MIN_SPEED_RATIO = 0.20
 YOUTUBE_SPEED_FLOOR_CAP = 10_000_000 / 8
 MAX_BODY_SIZE_RATIO = 4
 SUITE = "https://hyperion-cs.github.io/dpi-checkers/ru/tcp-16-20/suite.v2.json"
+DPI_EXCLUSIONS = Path(__file__).with_name("dpi-excluded-hosts.txt")
 HOST_RE = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+DISCORD_GIF = ("cdn.discordapp.com", "/emojis/1575632775338262688.gif", "discord-gif")
 DISCORD_VOICE = ("--filter-udp=19294-19344,50000-50100 --filter-l7=discord,stun "
                  "--payload=discord_ip_discovery,stun --lua-desync=fake:blob=ACTIVE_DISCORD_UDP:repeats=6")
 DIRECT_EXCLUSIONS = (
@@ -160,7 +163,7 @@ def complexity(candidate):
 
 def probe_event(endpoint, metric, **details):
     host, address, _, protocol = endpoint
-    fields = ("ok", "code", "exit", "bytes", "handshake", "ttfb", "gap", "speed", "criterion")
+    fields = ("ok", "code", "exit", "bytes", "handshake", "ttfb", "gap", "speed", "criterion", "network_waits")
     result = {field: metric[field] for field in fields if field in metric}
     error = metric.get("error")
     if isinstance(error, str) and re.fullmatch(r"[\w-]{1,48}", error):
@@ -211,8 +214,22 @@ def rank_candidates(results):
     return sorted(results, key=order), quality
 
 
+def dpi_no_data(sample):
+    return (not sample.get("ok") and not sample.get("bytes", 0) and not sample.get("code", 0)
+            and (sample.get("exit") in (7, 28, 35, 55, 56) or sample.get("error") == "timeout"))
+
+
 def metric_problem(sample, reference, kind=None):
     if not sample.get("ok"):
+        if kind == "dpi":
+            if sample.get("code", 0) >= 300:
+                return "target_response"
+            if dpi_no_data(sample):
+                return "target_no_data" if sample.get("repeated_no_data") else "target_timeout"
+            if 16384 <= sample.get("bytes", 0) <= 20480 and (
+                sample.get("exit") == 28 or sample.get("gap", 0) > 2
+            ):
+                return "freeze"
         return "availability"
     for field in ("handshake", "ttfb"):
         baseline = reference.get(field, 0)
@@ -586,7 +603,10 @@ class Runtime:
                     break
 
     def control(self):
-        return self.probe(self.external_control[0]) if self.external_control else None
+        if self.external_control is None:
+            return None
+        host, address, _, _ = self.external_control[0]
+        return self.probe((host, address, "/__down?bytes=16384", "control"))
 
     def wait(self, seconds):
         until = time.monotonic() + seconds
@@ -677,7 +697,7 @@ def suite_hosts(raw):
         elif isinstance(data, list):
             for value in data:
                 yield from visit(value)
-    hosts = sorted(set(visit(json.loads(raw))))
+    hosts = sorted(set(visit(json.loads(raw))) - domain_list(DPI_EXCLUSIONS))
     if not hosts:
         raise BuildError("В списке теста 16–20 КБ нет серверов.")
     return hosts
@@ -771,18 +791,27 @@ class Builder:
         atomic_write(config, render_profile(self.state, selected, "%PROFILE%/auto"))
         runtime.engine("trial-debug" if debug else "trial", config)
 
-    def checked_probe(self, data, endpoint, sample=None):
+    def checked_probe(self, data, endpoint, sample=None, *, isolated=None, baseline=None):
+        runtime = self.runtime if isolated is None else isolated
         if sample is None:
-            sample = self.runtime.probe(endpoint)
+            sample = runtime.probe(endpoint)
         transient = sample.get("code") == 429 or sample.get("exit") in (7, 28, 35, 55, 56) or sample.get("error") == "timeout"
         if sample.get("ok") or not transient or not self.control_ready:
             return sample
-        result = self.runtime.control()
-        if result is not None and not result.get("ok"):
-            data["control_failures"] = data.get("control_failures", 0) + 1
-            self.say("cooldown", seconds=COOLDOWN)
-            self.runtime.wait(COOLDOWN)
-            return self.runtime.probe(endpoint)
+        control = runtime.control()
+        waits = 0
+        while control is not None and not control.get("ok"):
+            waits += 1
+            self.say("cooldown", seconds=COOLDOWN, **probe_event(endpoint, {}))
+            runtime.wait(COOLDOWN)
+            control = runtime.control()
+        if waits:
+            self.say("control_restored", **probe_event(endpoint, {}))
+            sample = dict(runtime.probe(endpoint), network_waits=waits)
+            if isolated is None:
+                data["control_failures"] = data.get("control_failures", 0) + waits
+        if endpoint[3] == "dpi" and control and control.get("ok") and dpi_no_data(sample) and dpi_no_data(baseline or {}):
+            sample = dict(sample, repeated_no_data=True)
         return sample
 
     def baseline_map(self, group, step, jobs, function, *, address_independent=False, describe=None):
@@ -834,10 +863,14 @@ class Builder:
             details = self.diagnostic_details(endpoint, metric)
         evidence = {"endpoint": endpoint, "metric": metric, **details}
         kind = endpoint[3]
-        if kind != "quic" and metric.get("exit") in (7, 28) and not metric.get("connect"):
+        if kind == "dpi" and (problem := metric_problem(metric, {}, kind)):
+            evidence["diagnosis"] = {
+                "target_response": "Ответ сервера не позволяет оценить замирание.",
+                "target_timeout": "Передача не началась. Замирание не подтверждено.",
+                "freeze": "Передача замирает после 16–20 КиБ.",
+            }.get(problem, "Не удалось выполнить замер.")
+        elif kind != "quic" and metric.get("exit") in (7, 28) and not metric.get("connect"):
             evidence["diagnosis"] = "TCP 443 недоступен при этой проверке."
-        elif kind == "dpi" and not metric.get("ok") and 16384 <= metric.get("bytes", 0) <= 20480:
-            evidence["diagnosis"] = "Передача замирает после 16–20 КиБ."
         if metric is not sample or evidence.get("diagnosis"):
             self.say("probe", group=group, action="result",
                      **probe_event(endpoint, metric, diagnosis=evidence.get("diagnosis"), **details))
@@ -875,7 +908,7 @@ class Builder:
         # so concurrent downloads do not change the final comparison threshold.
         sites = [(site, endpoints_for(site, addresses.get(site[0], []))) for site in data["sites"]]
         light = [endpoint for _, endpoints in sites for endpoint in endpoints
-                 if endpoint[3] not in {"media", "quic", "attachment"}]
+                 if endpoint[3] not in {"media", "quic", "attachment", "discord-gif"}]
         light_samples = dict(zip(map(tuple, light), self.baseline_map(group, "connection", light,
                                                                 self.baseline_probe, address_independent=True,
                                                                 describe=lambda endpoint, result:
@@ -900,7 +933,8 @@ class Builder:
         if sites:
             self.say("diagnostic", group=group, step="evidence", completed=len(sites), total=len(sites))
         tested = {item["endpoint"][0] for item in data["baseline"]}
-        if not hosts or tested != set(hosts):
+        data["missing_targets"] = sorted(set(hosts) - tested)
+        if not tested:
             data["status"] = "incomplete"
         elif all(entry["metric"].get("ok") for entry in data["baseline"]):
             data["status"] = "healthy"
@@ -945,7 +979,7 @@ class Builder:
         self.state["http_checked"] = True
         self.save()
 
-    def validate(self, data, count, min_ips, *, keep_going=False):
+    def validate(self, data, count, min_ips, *, keep_going=False, isolated=None, allow_unassessable=False):
         evidence = data["baseline"]
         sites = {}
         for item in evidence:
@@ -968,7 +1002,9 @@ class Builder:
                 probes.append(alternative)
         else:
             probes += [item for item in all_probes if item not in probes]
-        reference_evidence = data.get("reference_baseline", evidence)
+        # Isolated workers share the uplink, so timing thresholds are applied
+        # only when confirming the profile on the main connection.
+        reference_evidence = data.get("reference_baseline", evidence) if isolated is None else []
         refs = {tuple(entry["endpoint"]): entry["metric"] for entry in reference_evidence if entry["metric"].get("ok")}
         controls = {}
         for kind in {entry["endpoint"][3] for entry in evidence}:
@@ -978,18 +1014,21 @@ class Builder:
                               for field in ("handshake", "ttfb", "speed", "bytes")
                               if any(field in metric for metric in comparable)}
         measurements = []
+        baseline = {tuple(item["endpoint"]): item["metric"] for item in evidence}
         for endpoint in (probes * (1 + count // len(probes)))[:count]:
-            sample = self.checked_probe(data, endpoint)
+            sample = self.checked_probe(data, endpoint, isolated=isolated, baseline=baseline[tuple(endpoint)])
             reference = refs.get(tuple(endpoint), controls.get(endpoint[3], {}))
-            if not reference and endpoint[3] == "http":
-                reference = next((item["http-case"] for item in evidence if item["endpoint"] == endpoint), {})
-            if not reference and endpoint[3] != "ws":
+            if isolated is None and not reference and endpoint[3] == "http":
+                reference = next((item.get("http-case", {}) for item in evidence if item["endpoint"] == endpoint), {})
+            if isolated is None and not reference and endpoint[3] != "ws":
                 reference = data.get("external_reference", {})
             problem = metric_problem(sample, reference, endpoint[3])
             measurements.append(dict(endpoint=endpoint, criterion=problem, **sample))
             if problem and not keep_going:
                 return False, measurements
-        return not any(sample["criterion"] for sample in measurements), measurements
+        measured = [sample for sample in measurements
+                    if not (allow_unassessable and sample["criterion"] in DPI_UNASSESSABLE)]
+        return bool(measured) and not any(sample["criterion"] for sample in measured), measurements
 
     def integration(self, selected, log_name=None):
         self.trial(selected, debug=bool(log_name))
@@ -1003,11 +1042,17 @@ class Builder:
                 data = target_subset(data, covered)
             addresses = len({endpoint[1] for endpoint in data["endpoints"]})
             minimum = min(3, addresses) if name in selected else 1
-            ok, measurements = self.validate(data, max(STABLE, len(data["endpoints"])), minimum)
+            ok, measurements = self.validate(
+                data, max(STABLE, len(data["endpoints"])), minimum, keep_going=True,
+                allow_unassessable=name == "dpi",
+            )
+            self.state["groups"][name]["unassessed"] = sorted({
+                (sample["endpoint"][0], sample["criterion"]) for sample in measurements
+                if sample["criterion"] in DPI_UNASSESSABLE
+            })
             results[name] = {"ok": ok, "measurements": measurements}
-            if not ok:
+            if not ok and self.last_regression is None:
                 self.last_regression = name
-                break
         if log_name and (selected or preset_filters(self.state)):
             engine_log = self.runtime.run_dir / "nfqws2.log"
             if engine_log.is_file():
@@ -1090,6 +1135,7 @@ class Builder:
                          total=len(outcomes[group]), failed=[host for host, ok in outcomes[group].items() if not ok])
             self.state["preset_trials"].append({"name": name, "results": outcomes})
             all_pass = all(sites and all(sites.values()) and not groups[group].get("required_missing")
+                           and not groups[group].get("missing_targets")
                            and groups[group]["status"] != "incomplete" and reference_ready(group, groups[group])
                            for group, sites in outcomes.items())
             if all_pass and name not in self.state.get("dismissed_presets", []):
@@ -1247,32 +1293,111 @@ class Builder:
             result["error"] = str(exc)
             self.runtime.engine("pause")
         else:
-            pending = pending_targets(data)
-            address_count = len({endpoint[1] for endpoint in pending["endpoints"]})
-            minimum = min(3, address_count)
-            fast, metrics = self.validate(pending, QUICK, min(minimum, 2) or 1)
-            result["quick"] = metrics
-            if fast:
-                result["ok"], result["stability"] = self.validate(pending, max(STABLE, len(pending["endpoints"])), minimum)
-            samples = result.get("stability", result["quick"])
-            if not syn_candidate(candidate) and any(sample.get("ok") and not sample.get("criterion") for sample in samples):
-                family = "quic" if group == QUIC_PHASE else "http" if group == HTTP_PHASE else "https"
-                payload = PROTOCOLS.get(family, ("tcp", 443, "tls", "tls_client_hello"))[3]
-                self.record_fallback(family, [generated_options(candidate, payload)],
-                                     generated_blobs(candidate, family), LABELS[group])
-        measured = result.get("stability", result.get("quick", []))
-        details = (probe_event(measured[-1]["endpoint"], measured[-1]) if measured and not result["ok"] else {})
-        self.say("candidate_result", group=group, index=index + 1, ok=result["ok"],
-                 completed=len(measured), started="quick" in result, **details)
+            pending = self.candidate_targets(data)
+            result["ok"], result["stability"] = self.validate(
+                pending, max(STABLE, len(pending["endpoints"])), 1, keep_going=True,
+                allow_unassessable=group == "dpi",
+            )
+        self.report_candidate(group, result)
         return result
+
+    def report_candidate(self, group, result):
+        samples = result.get("stability", [])
+        failed = next((sample for sample in samples if sample.get("criterion") not in DPI_UNASSESSABLE
+                       and sample.get("criterion")), None)
+        details = probe_event(failed["endpoint"], failed) if failed is not None else {}
+        unassessed = sorted({sample["endpoint"][0] for sample in samples if sample.get("criterion") in DPI_UNASSESSABLE})
+        self.say("candidate_result", group=group, index=result["index"] + 1, ok=result["ok"],
+                 completed=len(samples), started="stability" in result, unassessed=unassessed, **details)
+
+    def record_candidate_fallback(self, group, result):
+        candidate = result["args"]
+        if syn_candidate(candidate) or not any(
+            sample.get("ok") and not sample.get("criterion") for sample in result.get("stability", [])
+        ):
+            return
+        family = "quic" if group == QUIC_PHASE else "http" if group == HTTP_PHASE else "https"
+        payload = PROTOCOLS.get(family, ("tcp", 443, "tls", "tls_client_hello"))[3]
+        self.record_fallback(family, [generated_options(candidate, payload)], generated_blobs(candidate, family), LABELS[group])
 
     def measure_candidate(self, group, data, selected, index):
         result = self.measure(group, data, selected, data["queue"][index], index, len(data["queue"]))
+        return self.save_candidate(group, data, index, result)
+
+    def save_candidate(self, group, data, index, result):
+        self.record_candidate_fallback(group, result)
         atomic_write(self.candidate_dir / f"{group}-{index + 1:03d}.json",
                      json.dumps(result, ensure_ascii=False, indent=2) + "\n")
         data["tried"].append({"index": index, "ok": result["ok"]})
         self.save()
         return result["ok"]
+
+    def candidate_targets(self, data):
+        pending = pending_targets(data)
+        evidence = sorted(pending["baseline"], key=lambda item: (
+            bool(item["metric"].get("ok")),
+            not (item["metric"].get("exit") == 28 or item["metric"].get("error") == "timeout"),
+        ))
+        return dict(pending, baseline=evidence)
+
+    def measure_isolated(self, lane, group, data, selected, candidate, index):
+        result = {"index": index, "args": candidate, "ok": False}
+        try:
+            self.trial(dict(selected, **{group: candidate}), runtime=lane)
+            result["ok"], result["stability"] = self.validate(
+                data, len(data["endpoints"]), 1, keep_going=True, isolated=lane,
+                allow_unassessable=group == "dpi",
+            )
+        except (Interrupted, MediaExpired):
+            raise
+        except (BuildError, OSError, subprocess.TimeoutExpired) as error:
+            result["error"] = str(error)
+        finally:
+            lane.engine("pause")
+        return result
+
+    def rolling_trials(self, lanes, candidates, group, data, selected, total, pause_queue=lambda: False):
+        self.runtime.engine("pause")
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+            free = list(lanes)
+            active = {}
+            try:
+                while True:
+                    while free and not pause_queue():
+                        entry = next(candidates, None)
+                        if entry is None:
+                            break
+                        index, candidate = entry
+                        self.runtime.check_cancel()
+                        self.say("candidate", group=group, index=index + 1, total=total, args=list(candidate))
+                        self.say("progress", group=group, index=index + 1, total=total)
+                        lane = free.pop()
+                        active[pool.submit(self.measure_isolated, lane, group, data, selected, candidate, index)] = lane
+                    if not active:
+                        break
+                    completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        free.append(active.pop(future))
+                        result = future.result()
+                        self.report_candidate(group, result)
+                        yield result
+            finally:
+                for future in active:
+                    future.cancel()
+
+    def isolated_targets(self, data):
+        targets = self.candidate_targets(data)
+        ipv4 = [item for item in targets["baseline"] if ipaddress.ip_address(item["endpoint"][1]).version == 4]
+        # A target is a hostname, path and protocol. A target with only an
+        # IPv6 address must still be measured on the main connection.
+        def target(item):
+            host, _, path, kind = item["endpoint"]
+            return host, path, kind
+
+        if {target(item) for item in ipv4} != {target(item) for item in targets["baseline"]}:
+            return [], targets
+        return [item["endpoint"] for item in ipv4], dict(targets, baseline=ipv4,
+                                                         endpoints=[item["endpoint"] for item in ipv4])
 
     def retest(self, group, data, selected, winners):
         pending = pending_targets(data)
@@ -1290,45 +1415,33 @@ class Builder:
                 refs = [item["metric"] for item in data["baseline"]
                         if item["endpoint"][3] == endpoint[3] and item["metric"].get("ok")]
                 reference = refs[0] if refs else data.get("external_reference", {})
-                results.append(stable_metric(self.runtime.probe(endpoint), reference, endpoint[3]))
+                baseline = next((item["metric"] for item in pending["baseline"] if item["endpoint"] == endpoint), {})
+                sample = self.checked_probe(data, endpoint, baseline=baseline)
+                problem = metric_problem(sample, reference, endpoint[3])
+                results.append(problem is None or problem in DPI_UNASSESSABLE)
                 self.save()
         return [index for index in winners if False not in scores.get(str(index), [])]
 
-    def screen_candidate(self, lane, selected, group, candidate, samples):
-        try:
-            self.trial(dict(selected, **{group: candidate}), runtime=lane)
-            # This provisional check leaves out the speed threshold. The veth
-            # path and shared uplink cannot certify the host's actual results.
-            return all(lane.probe(endpoint).get("ok", False) for endpoint in samples)
-        except (Interrupted, MediaExpired):
-            raise
-        except (BuildError, OSError, subprocess.TimeoutExpired):
-            return None
-        finally:
-            lane.engine("pause")
-
-    def screen_samples(self, data):
-        data = pending_targets(data)
-        by_target = {}
-        for endpoint in data["endpoints"]:
-            host, address, path, kind = endpoint
-            if ipaddress.ip_address(address).version == 4:
-                by_target.setdefault((host, path, kind), []).append(endpoint)
-        samples = {}
-        for batch in zip_longest(*by_target.values()):
-            for endpoint in batch:
-                if endpoint is not None:
-                    samples.setdefault(endpoint[1], endpoint)
-        return list(samples.values())[:QUICK]
-
     @contextlib.contextmanager
     def screening_lanes(self, group, samples):
-        if self.candidate_workers <= 1 or len(samples) < 2:
+        if self.candidate_workers <= 1:
             yield []
             return
+        if not samples:
+            self.say("screen", group=group, status="fallback", reason="Не у всех целей есть IPv4-адрес.")
+            yield []
+            return
+        addresses = [endpoint[1] for endpoint in samples]
+        if self.control_ready:
+            control_address = self.runtime.external_control[0][1]
+            if ipaddress.ip_address(control_address).version != 4:
+                self.say("screen", group=group, status="fallback", reason="Контрольный сервер доступен только по IPv6.")
+                yield []
+                return
+            addresses.append(control_address)
         self.runtime.engine("pause")
         isolated = IsolatedWorkers(self.runtime, self.candidate_workers,
-                                   [endpoint[1] for endpoint in samples], atomic_write)
+                                   addresses, atomic_write)
         try:
             try:
                 lanes = isolated.open()
@@ -1343,33 +1456,23 @@ class Builder:
         finally:
             isolated.close()
 
-    def screen_batch(self, pool, lanes, group, selected, batch, samples):
-        self.runtime.engine("pause")
-        submitted = {pool.submit(self.screen_candidate, lane, selected, group, candidate, samples): index
-                     for lane, (index, candidate) in zip(lanes, batch)}
-        results = {}
-        for future in as_completed(submitted):
-            index = submitted[future]
-            passed = future.result()
-            results[index] = passed
-            self.say("screen", group=group, index=index + 1,
-                     status="passed" if passed else "recheck")
-        return results
-
     def search_initial_parallel(self, group, data, selected, eligible, tested):
         pending = [(index, data["queue"][index]) for index in eligible if index not in tested]
         if len(pending) < 2 or self.candidate_workers <= 1:
             return False
-        samples = self.screen_samples(data)
+        samples, targets = self.isolated_targets(data)
+        retry = []
         with self.screening_lanes(group, samples) as lanes:
             if not lanes:
                 return False
-            with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
-                for offset in range(0, len(pending), len(lanes)):
-                    batch = pending[offset:offset + len(lanes)]
-                    results = self.screen_batch(pool, lanes, group, selected, batch, samples)
-                    for index, _ in sorted(batch, key=lambda entry: not results.get(entry[0])):
-                        tested[index] = self.measure_candidate(group, data, selected, index)
+            for result in self.rolling_trials(lanes, iter(pending), group, targets, selected, len(data["queue"])):
+                index = result["index"]
+                if "error" in result:
+                    retry.append(index)
+                else:
+                    tested[index] = self.save_candidate(group, data, index, result)
+        for index in retry:
+            tested[index] = self.measure_candidate(group, data, selected, index)
         return True
 
     def search(self, group, data):
@@ -1408,6 +1511,18 @@ class Builder:
                     data["selection_metrics"] = quality[index]
                     self.save()
                     return
+        elif group == "dpi" and tested and not data.get("exhaustive"):
+            unassessed = set()
+            for index in tested:
+                artifact = self.candidate_dir / f"{group}-{index + 1:03d}.json"
+                samples = json.loads(artifact.read_text(encoding="utf-8")).get("stability", [])
+                if not samples or any(sample.get("criterion") not in DPI_UNASSESSABLE for sample in samples):
+                    break
+                unassessed.update((sample["endpoint"][0], sample["criterion"]) for sample in samples)
+            else:
+                data.update(status="incomplete", unassessed=sorted(unassessed))
+                self.save()
+                return
         if self.exhaustive_search(group, data, selected, rejected):
             return
         data["status"] = "exhausted"
@@ -1453,62 +1568,86 @@ class Builder:
             checkpoint["finished"] = sorted(finished)
             self.save()
 
-        samples = self.screen_samples(data) if self.candidate_workers > 1 else []
-        with self.screening_lanes(group, samples) as lanes:
-            with ThreadPoolExecutor(max_workers=len(lanes) or 1) as pool:
-                while True:
-                    self.runtime.check_cancel()
-                    remaining = checkpoint.get("batch_end", checkpoint["cursor"] + EXHAUSTIVE_COMPARISON) - checkpoint["cursor"]
-                    batch = list(islice(full, remaining))
-                    if batch:
-                        checkpoint["batch_end"] = batch[-1][0] + 1
-                    eligible = []
-                    for index, candidate in batch:
-                        if index in finished:
-                            continue
-                        if candidate in checked or candidate in rejected or (syn_candidate(candidate) and not allow_syn):
-                            record(index)
-                        else:
-                            eligible.append((index, candidate))
-                    hints = {}
-                    if lanes:
-                        for offset in range(0, len(eligible), len(lanes)):
-                            hints.update(self.screen_batch(pool, lanes, group, selected,
-                                                           eligible[offset:offset + len(lanes)], samples))
-                    for index, candidate in sorted(eligible, key=lambda entry: not hints.get(entry[0])):
-                        result = self.measure(group, data, selected, candidate, index, None)
-                        stable = result.get("stability", [])
-                        quick = result.get("quick", [])
-                        quality = (sum(item.get("ok", False) for item in stable),
-                                   sum(item.get("ok", False) for item in quick),
-                                   max((item.get("bytes", 0) for item in stable + quick), default=0))
-                        if tuple(checkpoint.get("quality", [])) < quality:
-                            checkpoint.update(quality=quality, best=result)
-                        if result["ok"]:
-                            ready[str(index)] = result
-                        checkpoint["tested"] += 1
-                        record(index)
-                    finalists = {int(index): result for index, result in ready.items()
-                                 if tuple(result["args"]) not in rejected}
-                    winners, quality = rank_candidates(finalists)
-                    for index in winners:
-                        result = finalists[index]
-                        candidate = result["args"]
-                        artifact = f"{group}-full-{index + 1}"
-                        if self.qualify(group, data, selected, candidate, artifact):
-                            atomic_write(self.candidate_dir / f"{artifact}.json",
-                                         json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-                            data["selection_metrics"] = quality[index]
-                            del ready[str(index)]
-                            self.save()
-                            return True
-                        del ready[str(index)]
-                        self.save()
-                    ready.clear()
-                    checkpoint.pop("batch_end", None)
+        def finish_trial(index, result):
+            self.record_candidate_fallback(group, result)
+            stable = result.get("stability", [])
+            quick = result.get("quick", [])
+            quality = (sum(item.get("ok", False) for item in stable),
+                       sum(item.get("ok", False) for item in quick),
+                       max((item.get("bytes", 0) for item in stable + quick), default=0))
+            if tuple(checkpoint.get("quality", [])) < quality:
+                checkpoint.update(quality=quality, best=result)
+            if result["ok"]:
+                ready[str(index)] = result
+            checkpoint["tested"] += 1
+            record(index)
+
+        def qualify_ready():
+            finalists = {int(index): result for index, result in ready.items() if tuple(result["args"]) not in rejected}
+            winners, quality = rank_candidates(finalists)
+            for index in winners:
+                result = finalists[index]
+                artifact = f"{group}-full-{index + 1}"
+                if self.qualify(group, data, selected, result["args"], artifact):
+                    atomic_write(self.candidate_dir / f"{artifact}.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+                    data["selection_metrics"] = quality[index]
+                    del ready[str(index)]
                     self.save()
-                    if not batch and remaining:
-                        break
+                    return True
+                del ready[str(index)]
+                self.save()
+            ready.clear()
+            return False
+
+        def eligible_trials(batch):
+            for index, candidate in batch:
+                self.runtime.check_cancel()
+                if index in finished:
+                    continue
+                if candidate in checked or candidate in rejected or (syn_candidate(candidate) and not allow_syn):
+                    record(index)
+                else:
+                    yield index, candidate
+
+        samples, targets = self.isolated_targets(data) if self.candidate_workers > 1 else ([], None)
+        with self.screening_lanes(group, samples) as lanes:
+            if lanes:
+                checkpoint.pop("batch_end", None)
+                pending = eligible_trials(full)
+                while True:
+                    retry = []
+                    had_candidate = bool(ready)
+
+                    def pause_queue():
+                        return bool(ready) or len(retry) >= len(lanes)
+
+                    for result in self.rolling_trials(lanes, pending, group, targets, selected, None, pause_queue):
+                        had_candidate = True
+                        index = result["index"]
+                        if "error" in result:
+                            retry.append((index, result["args"]))
+                        else:
+                            finish_trial(index, result)
+                    for index, candidate in retry:
+                        finish_trial(index, self.measure(group, data, selected, candidate, index, None))
+                    if qualify_ready():
+                        return True
+                    if not had_candidate:
+                        return False
+            while True:
+                self.runtime.check_cancel()
+                remaining = checkpoint.get("batch_end", checkpoint["cursor"] + EXHAUSTIVE_COMPARISON) - checkpoint["cursor"]
+                batch = list(islice(full, remaining))
+                if batch:
+                    checkpoint["batch_end"] = batch[-1][0] + 1
+                for index, candidate in eligible_trials(batch):
+                    finish_trial(index, self.measure(group, data, selected, candidate, index, None))
+                if qualify_ready():
+                    return True
+                checkpoint.pop("batch_end", None)
+                self.save()
+                if not batch and remaining:
+                    break
         return False
 
     def reject(self, group, quic=False, attached=True):
@@ -1533,19 +1672,39 @@ class Builder:
         self.state["status"] = "running"
         self.save()
 
+    def refresh_dpi_targets(self):
+        group = self.state["groups"].get("dpi")
+        if group is None:
+            return
+        excluded = domain_list(DPI_EXCLUSIONS)
+        sites = [item for item in group["sites"] if item[0] not in excluded]
+        domains = [host for host in group["domains"] if host.removeprefix("^") not in excluded]
+        if sites == group["sites"] and domains == group["domains"] and not any(
+            endpoint[0] in excluded for endpoint in group["endpoints"]
+        ):
+            return
+        self.state["groups"]["dpi"] = dict(
+            sites=sites, domains=domains, baseline=[], endpoints=[], tried=[], rejected=[], selected=None, status="pending"
+        )
+        self.state.pop("presets_done", None)
+        self.save()
+
     def refresh_attachments(self):
         group = self.state["groups"].get("discord")
         if group is None:
             return
-        attachments = self.runtime.load_attachments()
-        old = [tuple(item) for item in group["sites"] if item[2] == "attachment"]
-        if old != attachments:
-            group["sites"] = [item for item in group["sites"] if item[2] != "attachment"] + attachments
+        kinds = {"attachment", "discord-gif"}
+        sites = [tuple(item) for item in group["sites"]]
+        static = [item for item in sites if item[2] not in kinds]
+        gif = [DISCORD_GIF] if any(item[0] == DISCORD_GIF[0] for item in static) else []
+        targets = static + gif + self.runtime.load_attachments()
+        if sites != targets:
+            group["sites"] = targets
             group.update(baseline=[], endpoints=[], tried=[], retests={}, status="pending", selected=None)
-            group.pop("preset_filters", None)
-            group.pop("preset_direct", None)
+            for key in ("preset_filters", "preset_direct", "selection_metrics", "exhaustive"):
+                group.pop(key, None)
             self.state.pop("presets_done", None)
-        group["required_missing"] = not attachments
+        group["required_missing"] = not gif
         self.save()
 
     def refresh_media(self, prepare_browser=True):
@@ -1607,11 +1766,16 @@ class Builder:
     def final_checks(self):
         while True:
             selected = self.selected()
+            unassessed = {}
             self.say("stage", name="final")
             for cycle in range(1, FINAL_CYCLES + 1):
                 if not self.integration(selected, f"final-{cycle}"):
                     break
+                for group, data in self.state["groups"].items():
+                    unassessed.setdefault(group, set()).update(map(tuple, data.get("unassessed", ())))
             else:
+                for group, missing in unassessed.items():
+                    self.state["groups"][group]["unassessed"] = sorted(missing)
                 return selected
             affected = self.last_regression
             covered = {name for name, data in self.state["groups"].items() if data.get("preset_filters")}
@@ -1627,6 +1791,7 @@ class Builder:
     def run(self, defer_save=False):
         try:
             self.runtime.check_cancel()
+            self.refresh_dpi_targets()
             self.refresh_media()
             self.refresh_attachments()
             snapshot = self.runtime.engine("snapshot").splitlines()
@@ -1661,7 +1826,8 @@ class Builder:
             covered = {group for group, data in self.state["groups"].items() if data.get("preset_filters")}
             has_profile = bool(selected or covered)
             bad = {group for group, data in self.state["groups"].items()
-                   if data["status"] not in {"healthy", "selected", "grafted"} or data.get("required_missing")}
+                   if data["status"] not in {"healthy", "selected", "grafted"} or data.get("required_missing")
+                   or data.get("missing_targets") or data.get("unassessed")}
             self.state.pop("qualification", None)
             self.runtime.check_cancel()
             browser_ok = False if bad & {"youtube", QUIC_PHASE} else self.check_browser("final")
@@ -1830,6 +1996,12 @@ class Builder:
                                   f'Успешные пробы стабильности, отсева и максимум байтов — {full["quality"]}.', ""])
             if group in final_measurements:
                 lines.extend([final_measurements[group], ""])
+            if data.get("missing_targets"):
+                lines.extend(["Не удалось разрешить имена: " + ", ".join(data["missing_targets"]) + ".", ""])
+            for host, reason in data.get("unassessed", ()):
+                explanation = ("неподходящий HTTP-ответ" if reason == "target_response"
+                               else "повторно не началась передача")
+                lines.append(f"- {host} · замирание не оценено: {explanation}.")
             for host, rule in data.get("preset_filters", {}).items():
                 lines.append(f'- {host} · правила из {rule["source"]}.')
             if data.get("selected") and data.get("selection_metrics"):
@@ -1850,7 +2022,7 @@ class Builder:
             if group == "discord" and data["selected"]:
                 lines.extend(["Правило голосового UDP взято из Flowseal. Его проверка требует авторизованного звонка.", ""])
             if data.get("required_missing"):
-                reason = ("Нет доступной тестовой ссылки на вложение Discord." if group == "discord" else
+                reason = ("CDN Discord исключён из списка целей для проверки GIF." if group == "discord" else
                           "Нет подходящих метаданных медиапотока или недоступна зависимость для HTTP/3.")
                 lines.extend([reason, ""])
             if data.get("control_failures"):

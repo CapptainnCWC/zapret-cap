@@ -485,16 +485,122 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(connections["192.0.2.1"]["metric"]["speed"], GOOD["speed"])
         self.assertFalse(connections["192.0.2.3"]["metric"]["ok"])
 
-    def test_isolated_screen_failure_cannot_discard_a_working_candidate(self):
+    def test_isolation_error_retries_candidate_on_main_connection(self):
         self.builder.new(("user",))
         self.builder.candidate_workers = 2
         with mock.patch.object(self.builder, "screening_lanes", return_value=nullcontext([object(), object()])), mock.patch.object(
-            self.builder, "screen_batch", return_value={0: False, 1: None}
+            self.builder, "measure_isolated",
+            side_effect=lambda lane, group, targets, selected, candidate, index:
+                {"index": index, "args": candidate, "ok": False, "error": "fixture isolation failure"},
         ) as screen:
             self.builder.run()
         self.assertTrue(screen.called)
         self.assertEqual(self.builder.state["status"], "complete")
         self.assertTrue(self.builder.state["groups"]["user"]["tried"][0]["ok"])
+
+    def test_idle_worker_starts_next_candidate_while_another_is_waiting(self):
+        self.builder.new(("user",))
+        next_started = threading.Event()
+        lanes = [object(), object()]
+
+        def measure(lane, group, data, selected, candidate, index):
+            if index == 0:
+                self.assertTrue(next_started.wait(3), "candidate 2 waited for candidate 0")
+            elif index == 2:
+                next_started.set()
+            return {"index": index, "args": candidate, "ok": False}
+
+        with mock.patch.object(self.builder, "measure_isolated", side_effect=measure):
+            results = list(self.builder.rolling_trials(lanes, iter(enumerate(RULES + RULES)), "user", {}, {}, 4))
+        self.assertCountEqual([result["index"] for result in results], range(4))
+
+    def test_isolated_candidate_probes_all_targets_even_after_timeout(self):
+        self.builder.new(("user",))
+        group = self.builder.state["groups"]["user"]
+        endpoints = [
+            ("works.example.org", "192.0.2.1", "/", "https"),
+            ("slow.example.org", "192.0.2.2", "/", "https"),
+            ("also.example.org", "192.0.2.3", "/", "https"),
+        ]
+        group.update(endpoints=endpoints, baseline=[
+            {"endpoint": endpoint, "metric": GOOD if index != 1 else {"ok": False, "exit": 28}}
+            for index, endpoint in enumerate(endpoints)
+        ])
+        lane = mock.Mock()
+        lane.probe.side_effect = lambda endpoint: {"ok": False, "exit": 28} if endpoint == endpoints[1] else GOOD
+        _, targets = self.builder.isolated_targets(group)
+        with mock.patch.object(self.builder, "trial"):
+            result = self.builder.measure_isolated(lane, "user", targets, {}, RULES[0], 0)
+        self.assertFalse(result["ok"])
+        self.assertEqual([call.args[0] for call in lane.probe.call_args_list], [endpoints[i] for i in (1, 0, 2)])
+
+    def test_candidate_retries_same_target_after_control_recovers_and_checks_remaining_targets(self):
+        self.builder.new(("dpi",))
+        endpoints = [
+            ("slow.example.org", "192.0.2.1", "/", "dpi"),
+            ("refuses.example.org", "192.0.2.2", "/", "dpi"),
+            ("works.example.org", "192.0.2.3", "/", "dpi"),
+        ]
+        covered = ("covered.example.org", "192.0.2.4", "/", "dpi")
+        timeout = {"ok": False, "exit": 28, "bytes": 0}
+        data = {"endpoints": endpoints + [covered], "preset_direct": [covered[0]],
+                "baseline": [{"endpoint": endpoint, "metric": timeout if index == 0 else GOOD}
+                             for index, endpoint in enumerate(endpoints + [covered])]}
+        self.builder.control_ready = True
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                runtime = mock.Mock()
+                calls = []
+
+                def probe_endpoint(endpoint):
+                    calls.append(endpoint)
+                    if calls == [endpoints[0]]:
+                        return timeout
+                    if endpoint == endpoints[1]:
+                        return {"ok": False, "code": 403, "bytes": 153}
+                    return GOOD
+
+                runtime.probe.side_effect = probe_endpoint
+                runtime.control.side_effect = [timeout, timeout, GOOD]
+                target_data = self.builder.candidate_targets(data)
+                self.assertEqual(target_data["endpoints"], endpoints)
+                with mock.patch.object(self.builder, "runtime", runtime):
+                    passed, metrics = self.builder.validate(
+                        target_data, len(endpoints), 1, keep_going=True, allow_unassessable=True,
+                        isolated=runtime if parallel else None,
+                    )
+                self.assertTrue(passed)
+                self.assertEqual(calls, [endpoints[0], *endpoints])
+                self.assertEqual(runtime.wait.call_args_list, [mock.call(cb.COOLDOWN), mock.call(cb.COOLDOWN)])
+                self.assertEqual(metrics[0]["network_waits"], 2)
+                self.assertEqual(metrics[1]["criterion"], "target_response")
+                self.assertIsNone(metrics[-1]["criterion"])
+
+    def test_dpi_distinguishes_timeout_without_data_from_stalled_transfer(self):
+        timeout = {"ok": False, "exit": 28, "bytes": 0}
+        self.assertEqual(cb.metric_problem(timeout, {}, "dpi"), "target_timeout")
+        self.assertEqual(cb.metric_problem(dict(timeout, repeated_no_data=True), {}, "dpi"), "target_no_data")
+        self.assertEqual(cb.metric_problem(dict(timeout, bytes=18 * 1024), {}, "dpi"), "freeze")
+        self.assertEqual(cb.metric_problem(dict(timeout, code=404), {}, "dpi"), "target_response")
+
+    def test_dpi_with_no_assessable_result_does_not_enter_exhaustive_search(self):
+        self.builder.new(("dpi",))
+        group = self.builder.state["groups"]["dpi"]
+        endpoint = ("refuses.example.org", "192.0.2.1", "/", "dpi")
+        group.update(status="search", queue=RULES, endpoints=[endpoint],
+                     baseline=[{"endpoint": endpoint, "metric": {"ok": False, "code": 403}}])
+
+        def measure(group, data, selected, candidate, index, total):
+            sample = {"endpoint": endpoint, "ok": False, "code": 403, "criterion": "target_response"}
+            return {"index": index, "args": candidate, "ok": False, "stability": [sample]}
+
+        with mock.patch.object(self.builder, "measure", side_effect=measure), mock.patch.object(
+            self.builder, "exhaustive_search"
+        ) as exhaustive:
+            self.builder.search("dpi", group)
+        exhaustive.assert_not_called()
+        self.assertEqual(group["status"], "incomplete")
+        self.assertEqual(group["unassessed"], [(endpoint[0], "target_response")])
 
     def test_parallel_exhaustive_compares_candidates_and_keeps_runner_up(self):
         self.builder.new(("user",))
@@ -505,19 +611,19 @@ class BuilderTest(unittest.TestCase):
         self.builder.candidate_workers = 2
         attempts = []
 
-        def measure(group_name, data, selected, candidate, index, total):
+        def measure(lane, group_name, data, selected, candidate, index):
             attempts.append(index)
             sample = dict(GOOD, endpoint=group["endpoints"][0], gap=0.1, speed=1000 * (index + 1))
             return {"ok": True, "index": index, "args": candidate, "stability": [sample]}
 
         with mock.patch.object(self.builder, "screening_lanes", return_value=nullcontext([object(), object()])), mock.patch.object(
-            self.builder, "screen_batch", return_value={0: False, 1: True}
+            self.builder, "measure_isolated", side_effect=measure
         ), mock.patch.object(cb.builder_search_space, "exhaustive_candidates", return_value=iter(enumerate([first, second]))), mock.patch.object(
-            self.builder, "measure", side_effect=measure
+            self.builder, "measure"
         ), mock.patch.object(self.builder, "integration", return_value=True):
             self.assertTrue(self.builder.exhaustive_search("user", group, {}, set()))
         self.assertEqual(group["selected"], second)
-        self.assertEqual(attempts, [1, 0])
+        self.assertCountEqual(attempts, [0, 1])
         self.assertEqual(group["exhaustive"]["cursor"], 2)
         self.assertEqual(list(group["exhaustive"]["ready"]), ["0"])
 
@@ -683,6 +789,49 @@ class BuilderTest(unittest.TestCase):
         self.assertNotIn("private", str(targets))
         self.assertIn("private", runtime.attachments[targets[0][1]])
 
+    def test_discord_resume_adds_gif_without_signed_links(self):
+        self.builder.runtime = cb.Runtime(self.root, self.root)
+        self.builder.new(("discord",))
+        group = self.builder.state["groups"]["discord"]
+        group.update(required_missing=True, tried=[{"ok": False}], exhaustive={"best": 1})
+        self.builder.state["presets_done"] = True
+        self.builder.refresh_attachments()
+        self.assertIn(cb.DISCORD_GIF, group["sites"])
+        self.assertFalse(group["required_missing"])
+        self.assertEqual(group["status"], "pending")
+        self.assertEqual(group["tried"], [])
+        self.assertNotIn("exhaustive", group)
+        self.assertNotIn("presets_done", self.builder.state)
+        self.builder.refresh_attachments()
+        self.assertEqual(group["sites"].count(cb.DISCORD_GIF), 1)
+
+    def test_excluded_dpi_endpoint_is_removed_from_fresh_and_resumed_runs(self):
+        blocked = "5fd8bdae.nip.io"
+        remaining = "dpi.example.org"
+        hosts = [blocked, "95.216.189.174", remaining]
+        self.assertEqual(cb.suite_hosts(json.dumps([{"host": host} for host in hosts])), [remaining])
+
+        self.builder.new(("dpi", "user"))
+        user = self.builder.state["groups"]["user"]
+        self.builder.state["groups"]["dpi"].update(
+            domains=hosts, sites=[(host, "/", "dpi") for host in hosts],
+            endpoints=[[blocked, hosts[1], "/", "dpi"]],
+            tried=[{"ok": False}], exhaustive={"cursor": 1040}, status="search",
+        )
+        self.builder.state["presets_done"] = True
+        self.builder.refresh_dpi_targets()
+        group = self.builder.state["groups"]["dpi"]
+        self.assertEqual(group["domains"], [remaining])
+        self.assertEqual(group["sites"], [(remaining, "/", "dpi")])
+        self.assertEqual(group["status"], "pending")
+        self.assertEqual(group["endpoints"], [])
+        self.assertEqual(group["tried"], [])
+        self.assertNotIn("exhaustive", group)
+        self.assertNotIn("presets_done", self.builder.state)
+        self.assertIs(user, self.builder.state["groups"]["user"])
+        self.builder.refresh_dpi_targets()
+        self.assertIs(group, self.builder.state["groups"]["dpi"])
+
     def test_status_cli_remains_unprivileged(self):
         result = subprocess.run([ROOT / "zapret", "build", "--status"], check=True, text=True,
                                 stdout=subprocess.PIPE, env={"ZAPRET_STATE": str(self.root)})
@@ -690,6 +839,38 @@ class BuilderTest(unittest.TestCase):
 
 
 class ProbeTest(unittest.TestCase):
+    def test_discord_gif_requires_a_complete_bounded_download(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            executable = Path(scratch) / "curl"
+            executable.write_text(r"""#!/usr/bin/python3
+import os
+from pathlib import Path
+import sys
+argv = sys.argv
+assert "--range" not in argv and "--location" not in argv
+assert "Accept-Encoding: identity" in argv and argv[argv.index("--max-filesize") + 1] == "524288"
+headers = "HTTP/1.1 200 OK\r\n" + os.environ["GIF_HEADERS"].replace("|", "\r\n") + "\r\n\r\n"
+Path(argv[argv.index("--dump-header") + 1]).write_bytes(headers.encode())
+sys.stdout.buffer.write(b"x" * int(os.environ["GIF_SIZE"]))
+sys.stderr.write("200 0.05 0.10 0.20 0 10000")
+""")
+            executable.chmod(0o700)
+            host, path, kind = cb.DISCORD_GIF
+            for label, headers, size, error in (
+                ("complete", "Content-Type: image/gif|Content-Length: 204800", 204800, None),
+                ("chunked", "Content-Type: image/gif|Transfer-Encoding: chunked", 204800, None),
+                ("short", "Content-Type: image/gif|Content-Length: 204801", 204800, "incomplete_gif"),
+                ("tiny", "Content-Type: image/gif|Content-Length: 100", 100, "incomplete_gif"),
+                ("unknown length", "Content-Type: image/gif", 204800, "missing_gif_length"),
+                ("HTML", "Content-Type: text/html|Content-Length: 204800", 204800, "invalid_gif_response"),
+                ("oversize", "Content-Type: image/gif|Transfer-Encoding: chunked", 524289, "gif_too_large"),
+            ):
+                with self.subTest(label=label), mock.patch.dict(
+                        os.environ, {"PATH": scratch, "GIF_HEADERS": headers, "GIF_SIZE": str(size)}):
+                    result = probe.curl_probe(host, "192.0.2.1", path, kind, scratch)
+                    self.assertEqual(result["ok"], error is None, result)
+                    self.assertEqual(result.get("error"), error)
+
     def test_tcp_media_validates_exact_range_and_content(self):
         with tempfile.TemporaryDirectory() as scratch:
             executable = Path(scratch) / "curl"

@@ -301,11 +301,16 @@ run_standard()
 dpi_targets_load()
 {
 	DPI_IDS=() DPI_PROVIDERS=() DPI_COUNTRIES=() DPI_HOSTS=()
+	local json id provider country host normalized excludes="$Z_HOME/lib/dpi-excluded-hosts.txt"
 	if [ -n "${MONITOR_HOST:-}" ]; then
+		host="${MONITOR_HOST,,}"
+		if grep -qxF -- "${host%.}" "$excludes" 2>/dev/null; then
+			warn "Этот адрес временно исключён из теста 16–20 КБ."
+			return 1
+		fi
 		DPI_IDS=(CUSTOM) DPI_PROVIDERS=(Custom) DPI_COUNTRIES=("") DPI_HOSTS=("$MONITOR_HOST")
 		return 0
 	fi
-	local json id provider country host
 	json="$(curl -fsS -m "$DPI_TIMEOUT" "${CURL_EXTRA[@]}" "${DPI_SUITE_URL_OVERRIDE:-$DPI_SUITE_URL}" 2>/dev/null)"
 	if [ -z "$json" ]; then
 		warn "Не удалось скачать список целей DPI-теста."
@@ -313,8 +318,10 @@ dpi_targets_load()
 	fi
 	while IFS='|' read -r id provider country host; do
 		[ -n "$host" ] || continue
+		normalized="${host,,}"
+		grep -qxF -- "${normalized%.}" "$excludes" 2>/dev/null && continue
 		DPI_IDS+=("$id") DPI_PROVIDERS+=("$provider") DPI_COUNTRIES+=("$country") DPI_HOSTS+=("$host")
-	done < <(printf '%s' "$json" | tr '{' '\n' | sed -nE 's/.*"id": *"([^"]+)".*"provider": *"([^"]*)".*"country": *"([^"]*)".*"host": *"([^"]+)".*/\1|\2|\3|\4/p')
+	done < <(printf '%s\n' "$json" | tr '{' '\n' | sed -nE 's/.*"id": *"([^"]+)".*"provider": *"([^"]*)".*"country": *"([^"]*)".*"host": *"([^"]+)".*/\1|\2|\3|\4/p')
 	[ ${#DPI_HOSTS[@]} -gt 0 ]
 }
 
