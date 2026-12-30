@@ -431,8 +431,17 @@ class BuilderPanel:
         self.progress_panel.add_css_class("builder-progress")
         self.progress_label = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
         self.progress_label.add_css_class("builder-progress-label")
+        self.workers_label = Gtk.Label(
+            xalign=0, wrap=True,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+        )
+        self.workers_label.add_css_class("dim-label")
+        self.workers_label.set_visible(False)
+        self.worker_slots = 0
+        self.active_workers = []
         self.progress = Gtk.ProgressBar()
         self.progress_panel.append(self.progress_label)
+        self.progress_panel.append(self.workers_label)
         self.progress_panel.append(self.progress)
         self.progress_panel.set_visible(False)
         self.widget.add(self.progress_panel)
@@ -449,6 +458,10 @@ class BuilderPanel:
                                       margin_top=8, margin_bottom=8, has_frame=True)
         scroller.set_child(view)
         self.log = Gtk.Expander(label="Журнал событий")
+        self.log.connect(
+            "notify::expanded",
+            lambda *_: GLib.idle_add(self.fit_window),
+        )
         self.log.set_child(scroller)
         self.log.set_visible(False)
         self.widget.add(self.log)
@@ -464,6 +477,60 @@ class BuilderPanel:
         self.widget.add(self.rollback)
         parent.append(self.widget)
         self.set_status({})
+
+    def fit_window(self):
+        content = self.win.get_content()
+        if content is None:
+            return False
+        _, nat_h, _, _ = content.measure(
+            Gtk.Orientation.VERTICAL, -1
+        )
+        cur_w, cur_h = self.win.get_default_size()
+        target_h = max(620, nat_h + 24)
+        display = self.win.get_display()
+        surface = self.win.get_surface()
+        if display and surface:
+            mon = display.get_monitor_at_surface(surface)
+            if mon:
+                max_h = int(mon.get_geometry().height * 0.9)
+                target_h = min(target_h, max_h)
+        if abs(target_h - cur_h) > 16:
+            self.win.set_default_size(cur_w, target_h)
+        self.win.queue_resize()
+        return False
+
+    def sync_workers_ui(self):
+        if self.worker_slots > 1 and self.active_workers:
+            lines = [
+                f"Воркер {i + 1} · {item}"
+                for i, (_, item) in enumerate(
+                    self.active_workers
+                )
+            ]
+            self.workers_label.set_label("\n".join(lines))
+            self.workers_label.set_visible(True)
+        else:
+            self.workers_label.set_label("")
+            self.workers_label.set_visible(False)
+        GLib.idle_add(self.fit_window)
+
+    def push_worker(self, key, text):
+        self.active_workers = [
+            (k, v) for k, v in self.active_workers if k != key
+        ]
+        limit = max(1, self.worker_slots)
+        if len(self.active_workers) >= limit:
+            self.active_workers.pop(0)
+        self.active_workers.append((key, text))
+        self.sync_workers_ui()
+
+    def pop_worker(self, key):
+        before = len(self.active_workers)
+        self.active_workers = [
+            (k, v) for k, v in self.active_workers if k != key
+        ]
+        if len(self.active_workers) != before:
+            self.sync_workers_ui()
 
     def button(self, row, label, action, busy=True):
         button = centered_button(label)
@@ -580,6 +647,9 @@ class BuilderPanel:
         self.log_buffer.set_text("")
         self.log.set_visible(True)
         self.progress.set_fraction(0)
+        self.worker_slots = 0
+        self.active_workers = []
+        self.sync_workers_ui()
         self.progress_label.set_label("Запуск")
         self.progress_panel.set_visible(True)
         self.stop_row.set_visible(args != ("--rollback",))
@@ -618,6 +688,9 @@ class BuilderPanel:
                 self.group = self.EVENT_GROUPS.get(event.get("group"), self.group)
                 self.stage = self.STAGES.get(event["name"], event["name"])
                 self.progress.set_fraction(0)
+                self.worker_slots = 0
+                self.active_workers = []
+                self.sync_workers_ui()
                 self.progress_label.set_label(self.stage)
                 line = " · ".join(filter(None, (self.group if event.get("group") else "", self.stage)))
             elif kind == "@diagnostic":
@@ -651,19 +724,31 @@ class BuilderPanel:
                 group = self.EVENT_GROUPS.get(event["group"], event["group"])
                 line = f'{group} · базовая проверка {event["passed"]} из {event["total"]} успешных · {status}'
             elif kind == "@candidate":
-                line = f'Кандидат {event["index"]} · {", ".join(event["args"])}'
+                desc = f'Кандидат {event["index"]} · {", ".join(event["args"])}'
+                line = desc
+                if self.worker_slots > 1:
+                    self.push_worker(("cand", event["index"]), desc)
             elif kind == "@preset":
                 line = f'Проверяю готовую стратегию · {event["name"]}'
-                self.progress_label.set_label(line)
+                if self.worker_slots > 1:
+                    self.push_worker(("preset", event["name"]), event["name"])
+                    self.progress_label.set_label(
+                        f"Проверяю готовые стратегии · {len(self.active_workers)} в работе"
+                    )
+                else:
+                    self.progress_label.set_label(line)
                 self.progress.pulse()
             elif kind == "@media_target":
                 line = f'YouTube HTTP/3 · {event["detail"]}'
             elif kind == "@preset_target":
+                if event.get("group") == "user":
+                    self.pop_worker(("preset", event["name"]))
                 group = self.EVENT_GROUPS.get(event["group"], event["group"])
                 line = f'{event["name"]} · {group} · прошли {event["passed"]} из {event["total"]} доменов'
                 if event.get("failed"):
                     line += " · сбой на " + ", ".join(event["failed"])
             elif kind == "@preset_result":
+                self.pop_worker(("preset", event["name"]))
                 outcome = "прошла итоговую проверку" if event["status"] == "ready" else "движок не запустил стратегию"
                 line = f'{event["name"]} · {outcome}'
             elif kind == "@preset_rule":
@@ -687,6 +772,7 @@ class BuilderPanel:
                 line = f'Сеть снова отвечает · повторяю запрос к {event["host"]}'
                 self.progress_label.set_label(line)
             elif kind == "@candidate_result":
+                self.pop_worker(("cand", event["index"]))
                 if event["ok"]:
                     outcome = f'прошёл проверяемые цели · {event["completed"]} проб'
                 elif event.get("host"):
@@ -701,7 +787,12 @@ class BuilderPanel:
                 line = f'Кандидат {event["index"]} · {outcome}'
             elif kind == "@screen":
                 if event["status"] == "ready":
-                    line = f'Проверка кандидатов · {event["workers"]} одновременно'
+                    self.worker_slots = event["workers"]
+                    self.active_workers = []
+                    self.sync_workers_ui()
+                    label = ("Проверка готовых стратегий" if event.get("group") == "presets"
+                             else "Проверка кандидатов")
+                    line = f'{label} · {event["workers"]} одновременно'
                     self.progress_label.set_label(line)
                 elif event["status"] == "fallback":
                     line = "Изолированный отбор недоступен. Продолжаю последовательно."
@@ -784,6 +875,9 @@ class BuilderPanel:
             self.video_stop.set()
             self.video_stop = None
         self.running = False
+        self.worker_slots = 0
+        self.active_workers = []
+        self.sync_workers_ui()
         self.progress_panel.set_visible(False)
         self.stop_row.set_visible(False)
         self.stop_row.set_title("Подбор выполняется")

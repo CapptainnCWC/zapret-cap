@@ -1171,14 +1171,108 @@ class Builder:
             self.say("media_target", detail=detail)
         return updated
 
+    def _static_preset_groups(self, groups):
+        static_groups, addresses = {}, []
+        for group, data in groups.items():
+            if group == QUIC_PHASE:
+                continue
+            endpoints = [
+                ep for ep in data["endpoints"]
+                if ep[3] not in {"media", "quic"}
+                and ipaddress.ip_address(ep[1]).version == 4
+            ]
+            baseline = [
+                item for item in data["baseline"]
+                if item["endpoint"][3] not in {"media", "quic"}
+                and ipaddress.ip_address(
+                    item["endpoint"][1]
+                ).version == 4
+            ]
+            if not endpoints:
+                continue
+            addresses.extend(ep[1] for ep in endpoints)
+            static_groups[group] = dict(
+                data, endpoints=endpoints, baseline=baseline,
+                reference_baseline=data.get(
+                    "reference_baseline", data["baseline"]
+                ),
+            )
+        if self.control_ready:
+            ctrl = self.runtime.external_control[0][1]
+            if ipaddress.ip_address(ctrl).version == 4:
+                addresses.append(ctrl)
+        return static_groups, list(dict.fromkeys(addresses))
+
+    def _probe_preset_static_lane(self, lane, path, content, targets, skip_groups):
+        name = f"{path.stem} (Zapret Cap)" if content is not None else path.stem
+        trial_path = lane.work / "legacy-preset.conf" if content is not None else path
+        if content is not None:
+            atomic_write(trial_path, content)
+        per_worker = max(1, 8 // max(1, self.candidate_workers))
+        result = {"name": name, "path": path, "content": content, "groups": {}}
+        try:
+            lane.engine("trial", trial_path)
+            for group, sites in targets.items():
+                if group in skip_groups:
+                    continue
+                site_results, initial_samples = {}, {}
+                jobs = list(dict.fromkeys(
+                    tuple(ep) for data in sites.values()
+                    for ep in data["endpoints"] if ep[3] in LIGHT_PROBES
+                ))
+                if len(jobs) > 1:
+                    for index, sample in parallel_probes(jobs, lane.probe, per_worker):
+                        initial_samples[jobs[index]] = sample
+                for host, data in sites.items():
+                    passed, metrics = self.validate(
+                        data, len(data["endpoints"]), 1, keep_going=True,
+                        isolated=lane, allow_unassessable=group == "dpi",
+                        initial_samples=initial_samples,
+                    )
+                    site_results[host] = (passed, metrics, data["endpoints"][0][3])
+                result["groups"][group] = site_results
+        except (Interrupted, MediaExpired):
+            raise
+        except BuildError:
+            result["engine_error"] = True
+        except (OSError, subprocess.TimeoutExpired) as error:
+            result["error"] = str(error)
+        finally:
+            lane.engine("pause")
+        return result
+
+    def _record_preset_host(self, name, prepared, group, host, kind, passed, metrics, failed_hosts, candidates):
+        media_host = group in {"youtube", QUIC_PHASE} and covers("googlevideo.com", host)
+        if passed and (host in failed_hosts.get(group, ()) or media_host):
+            rule = prepared.scope(host, kind)
+            scope_host = host
+            if media_host:
+                parent = prepared.scope("googlevideo.com", kind)
+                if parent and rule and [line.replace("^" + host + " ", "^googlevideo.com ") for line in
+                                        rule["sections"]] == parent["sections"]:
+                    scope_host = "googlevideo.com"
+                    rule = dict(parent, sections=[line.replace("--hostlist-domains=^googlevideo.com ",
+                                                              "--hostlist-domains=googlevideo.com ")
+                                                  for line in parent["sections"]])
+            if rule:
+                candidates.setdefault((group, scope_host), {})[name] = {
+                    "args": [], "stability": metrics, "rule": dict(rule, host=scope_host, source=name)}
+        if passed:
+            family = protocol_family(kind)
+            scope = prepared.scope(host, family)
+            if scope:
+                sections = [[word for word in rule.split()
+                             if option(word) in {"--payload", "--lua-desync", "--in-range", "--out-range"}]
+                            for rule in scope["sections"]]
+                self.record_fallback(family, sections, scope["blobs"], name)
+
     def try_presets(self, *, measured=None, candidates=None):
         groups = self.state["groups"]
         if self.state.get("presets_done"):
             return False
         presets = [(path, None) for path in preset_paths(HOME)]
-        if not presets:
-            presets.extend((HOME / "strategies" / f"{name}.conf", content)
-                           for name, content in legacy_presets(HOME).items())
+        presets.extend((HOME / "strategies" / f"{name}.conf", content)
+                       for name, content in legacy_presets(HOME).items())
         if not presets or ("youtube" not in groups and not any(data["endpoints"] for data in groups.values())):
             self.state["presets_done"] = True
             return False
@@ -1194,7 +1288,81 @@ class Builder:
         legacy_path = self.report / "legacy-preset.conf"
         fallback_preset = None
         self.state.pop("tcp_fallback_preset", None)
-        for path, content in presets:
+        remaining = list(presets)
+        if self.candidate_workers > 1 and len(presets) > 1:
+            static_groups, addresses = self._static_preset_groups(groups)
+            if static_groups and addresses:
+                static_targets = {
+                    group: {host: target_subset(data, {host}) for host in sorted({item[0] for item in data["endpoints"]})}
+                    for group, data in static_groups.items()
+                }
+                self.runtime.engine("pause")
+                isolated = IsolatedWorkers(self.runtime, min(self.candidate_workers, len(presets)), addresses, atomic_write)
+                try:
+                    try:
+                        lanes = isolated.open()
+                    except (IsolationError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                        self.say("screen", group="presets", status="fallback", reason=str(error))
+                        lanes = []
+                    if lanes:
+                        self.say("screen", group="presets", status="ready", workers=len(lanes))
+                        retry, queue = [], iter(presets)
+                        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+                            free, active = list(lanes), {}
+                            try:
+                                while True:
+                                    while free:
+                                        entry = next(queue, None)
+                                        if entry is None:
+                                            break
+                                        self.runtime.check_cancel()
+                                        path, content = entry
+                                        name = f"{path.stem} (Zapret Cap)" if content is not None else path.stem
+                                        self.say("preset", name=name)
+                                        skip = {g for g in static_targets if g in measured.get(name, {}) and g not in {"youtube", QUIC_PHASE}}
+                                        lane = free.pop()
+                                        active[pool.submit(self._probe_preset_static_lane, lane, path, content, static_targets, skip)] = (lane, path, content)
+                                    if not active:
+                                        break
+                                    done, _ = wait(active, return_when=FIRST_COMPLETED)
+                                    for future in done:
+                                        lane, path, content = active.pop(future)
+                                        free.append(lane)
+                                        res = future.result()
+                                        name = res["name"]
+                                        if res.get("engine_error"):
+                                            self.say("preset_result", name=name, status="engine_error")
+                                            continue
+                                        if "error" in res:
+                                            retry.append((path, content))
+                                            continue
+                                        outcomes = measured.setdefault(name, {})
+                                        prepared = ReadyStrategy(path, domain_list, covers, content)
+                                        for group, site_results in res["groups"].items():
+                                            outcomes[group] = {}
+                                            for host, (passed, metrics, kind) in site_results.items():
+                                                outcomes[group][host] = passed
+                                                self._record_preset_host(name, prepared, group, host, kind, passed, metrics, failed_hosts, candidates)
+                                            self.say("preset_target", name=name, group=group, passed=sum(outcomes[group].values()),
+                                                     total=len(outcomes[group]), failed=[h for h, ok in outcomes[group].items() if not ok])
+                                        static_ok = all(
+                                            outcomes.get(g) and all(outcomes[g].values()) and not static_groups[g].get("missing_targets")
+                                            and static_groups[g]["status"] != "incomplete" and reference_ready(g, static_groups[g])
+                                            for g in static_targets
+                                        )
+                                        if content is None and static_ok and name not in self.state.get("dismissed_presets", []):
+                                            retry.append((path, content))
+                                        else:
+                                            self.state["preset_trials"].append({"name": name, "results": outcomes})
+                                            self.save()
+                            finally:
+                                for future in active:
+                                    future.cancel()
+                        remaining = retry
+                finally:
+                    isolated.close()
+
+        for path, content in remaining:
             self.runtime.check_cancel()
             name, trial_path = path.stem, path
             if content is not None:
@@ -1218,7 +1386,17 @@ class Builder:
             for group, sites in targets.items():
                 if group in outcomes and group not in {"youtube", QUIC_PHASE}:
                     continue
-                outcomes[group] = {}
+                existing = outcomes.setdefault(group, {})
+                sites = {
+                    h: d for h, d in sites.items()
+                    if h not in existing
+                    or any(
+                        ep[3] in {"media", "quic"}
+                        for ep in d["endpoints"]
+                    )
+                }
+                if not sites:
+                    continue
                 initial_samples = {}
                 jobs = list(dict.fromkeys(tuple(ep) for data in sites.values()
                                           for ep in data["endpoints"] if ep[3] in LIGHT_PROBES))
@@ -1227,7 +1405,7 @@ class Builder:
                         initial_samples[jobs[index]] = sample
                 for host, data in sites.items():
                     passed, metrics = self.validate(data, len(data["endpoints"]), 1, keep_going=True,
-                                                    initial_samples=initial_samples)
+                                                    allow_unassessable=group == "dpi", initial_samples=initial_samples)
                     outcomes[group][host] = passed
                     media_host = group in {"youtube", QUIC_PHASE} and covers("googlevideo.com", host)
                     if passed and (host in failed_hosts.get(group, ()) or media_host):
