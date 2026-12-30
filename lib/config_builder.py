@@ -1836,7 +1836,10 @@ class Builder:
 
     def isolated_targets(self, data):
         targets = self.candidate_targets(data)
-        ipv4 = [item for item in targets["baseline"] if ipaddress.ip_address(item["endpoint"][1]).version == 4]
+        static = [item for item in targets["baseline"] if item["endpoint"][3] not in {"media", "quic"}]
+        ipv4 = [item for item in static if ipaddress.ip_address(item["endpoint"][1]).version == 4]
+        if not ipv4:
+            return [], targets
         # A target is a hostname, path and protocol. A target with only an
         # IPv6 address must still be measured on the main connection.
         def target(item):
@@ -1880,7 +1883,7 @@ class Builder:
 
     @contextlib.contextmanager
     def screening_lanes(self, group, samples):
-        if self.candidate_workers <= 1 or group in {"youtube", QUIC_PHASE}:
+        if self.candidate_workers <= 1 or group == QUIC_PHASE:
             yield []
             return
         if not samples:

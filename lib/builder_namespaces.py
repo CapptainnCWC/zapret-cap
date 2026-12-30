@@ -74,6 +74,8 @@ class IsolatedWorkers:
             self.command("ip", "-n", namespace, "link", "set", "lo", "up")
             self.command("ip", "-n", namespace, "addr", "add", lane["source"] + "/30", "dev", "eth0")
             self.command("ip", "-n", namespace, "link", "set", "eth0", "up")
+            self.command("ethtool", "-K", link, "tx", "off", "rx", "off", "gso", "off", "tso", "off", "gro", "off", required=False)
+            self.command("ip", "netns", "exec", namespace, "ethtool", "-K", "eth0", "tx", "off", "rx", "off", "gso", "off", "tso", "off", "gro", "off", required=False)
             self.command("ip", "-n", namespace, "route", "add", "default", "via", lane["gateway"])
 
         self.command("nft", "-f", self._rules_file(table, lanes, newly_enabled))
