@@ -52,7 +52,7 @@ USER_SAMPLE = 12
 MAX_IPS_PER_HOST = 3
 BASELINE_WORKERS = 4
 LIGHT_PROBES = {"https", "http", "http-case", "ws", "dpi"}
-DEFAULT_CANDIDATE_WORKERS = 2
+DEFAULT_CANDIDATE_WORKERS = 4
 EXHAUSTIVE_COMPARISON = 4
 PAUSE_RESOLUTION = 0.25
 LATENCY_FACTOR = 2
@@ -1176,8 +1176,9 @@ class Builder:
         if self.state.get("presets_done"):
             return False
         presets = [(path, None) for path in preset_paths(HOME)]
-        presets.extend((HOME / "strategies" / f"{name}.conf", content)
-                       for name, content in legacy_presets(HOME).items())
+        if not presets:
+            presets.extend((HOME / "strategies" / f"{name}.conf", content)
+                           for name, content in legacy_presets(HOME).items())
         if not presets or ("youtube" not in groups and not any(data["endpoints"] for data in groups.values())):
             self.state["presets_done"] = True
             return False

@@ -88,6 +88,7 @@ strategy_rank()
 		tested = ($2 != "" || $7 != "" || $11 != "")
 		site = ($2 != "" && $2 + $3 > 0) ? int($2 * 1000 / ($2 + $3)) : -1
 		freeze = ($7 != "" && $7 + $8 + $10 > 0) ? int($10 * 1000 / ($7 + $8 + $10)) : 1001
+		dpi_ok = ($7 != "" && $7 + $8 + $10 > 0) ? int($7 * 1000 / ($7 + $8 + $10)) : -1
 		if ($11 == "") {
 			video = 9999
 		} else {
@@ -96,8 +97,8 @@ strategy_rank()
 			video = kind * 100 + 60 - ((speed >= 1) ? int(log(speed) / log(2)) : 0)
 		}
 		ping = ($5 != "") ? $5 : -1
-		print (tested ? 0 : 1), 1000 - site, freeze, video, 1000 - ping, n, $1
-	}' | sort -t $'\t' -k1,1n -k2,2n -k3,3n -k4,4n -k5,5n -k6,6n | cut -f7
+		print (tested ? 0 : 1), 1000 - site, freeze, 1000 - dpi_ok, video, 1000 - ping, n, $1
+	}' | sort -t $'\t' -k1,1n -k2,2n -k3,3n -k4,4n -k5,5n -k6,6n -k7,7n | cut -f8
 }
 
 # awk-функция для итога загрузки видео: "8,3 МБ/с", "120 КБ/с, не докачалось", "зависло на 18 КБ", "не скачалось".
@@ -458,7 +459,7 @@ ytdlp()
 	local limit="$1"
 	shift
 	(cd "$VIDEO_DIR" && exec timeout "$limit" "${VIDEO_AS[@]}" env -i HOME="$VIDEO_DIR" PATH="$PATH" LANG=C.UTF-8 \
-		"${VIDEO_CMD[@]}" --ignore-config --no-cache-dir --no-playlist --socket-timeout "$VIDEO_STALL" "${VIDEO_EXTRA[@]}" "$@")
+		"${VIDEO_CMD[@]}" --ignore-config --no-cache-dir --no-playlist --socket-timeout 10 --extractor-args "youtube:player_client=android,web" "${VIDEO_EXTRA[@]}" "$@")
 }
 
 # Ссылки на поток действуют несколько часов и привязаны к адресу компьютера, поэтому ролик разбирается один раз,
@@ -532,6 +533,15 @@ run_video()
 	wait $!
 	rc=$?
 	read -r _ status got total elapsed < <(grep '^@video ' "$log" | tail -n1)
+	if [ "${got:-0}" = 0 ] && [ "${status:-}" != finished ]; then
+		ytdlp "$VIDEO_TIMEOUT" -f "$VIDEO_FORMAT" -o - \
+			--retries 0 --fragment-retries 0 --extractor-retries 0 --newline \
+			--progress-template 'download:@video %(progress.status)s %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.elapsed)s' \
+			"$VIDEO_URL" > /dev/null 2> "$log" &
+		wait $!
+		rc=$?
+		read -r _ status got total elapsed < <(grep '^@video ' "$log" | tail -n1)
+	fi
 	[[ "${got:-}" =~ ^[0-9]+$ ]] && VID_BYTES=$got
 	[[ "${total:-}" =~ ^[0-9]+$ ]] && VID_TOTAL=$total
 	[[ "${elapsed:-}" =~ ^[0-9.]+$ ]] && VID_MS="$(awk -v s="$elapsed" 'BEGIN { print int(s * 1000) }')"

@@ -193,7 +193,7 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
     plain = kind in {"http", "http-case"}
     port = 80 if plain else 443
     metrics = "%{stderr}%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer} %{size_upload} %{speed_download} %{local_ip} %{local_port}"
-    deadline = DPI_TIMEOUT if kind == "dpi" else DEADLINE
+    deadline = DPI_TIMEOUT if kind == "dpi" else (20 if media is not None else 8)
     connect_timeout = 3 if kind == "dpi" else CONNECT
     if kind == "dpi":
         metrics += " %{time_total}"
@@ -285,7 +285,7 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
             result["socket"] = {"src": output[6], "port": int(output[7])}
         result.update(code=int(code), connect=connect, handshake=handshake, ttfb=ttfb, speed=speed)
         if kind in {"https", "http", "http-case"}:
-            status = 200 <= code < 500
+            status = 200 <= code < 600
         else:
             status = 200 <= code < 400
         if kind == "dpi":

@@ -67,7 +67,7 @@ def media_info(args):
         cmd += ["--ignore-config", "--no-cache-dir", "--no-playlist", "--no-plugin-dirs"]
         timeout = getattr(args, "metadata_timeout", 60)
         if timeout < 60:
-            cmd += ["--socket-timeout", "8", "--extractor-retries", "0"]
+            cmd += ["--socket-timeout", "15", "--extractor-retries", "1"]
         cmd += ["-f", getattr(args, "media_format", "140/251/ba[protocol=https]"),
                 "-J", getattr(args, "video_url", VIDEO)]
         result = subprocess.run(cmd, cwd=work, env={"HOME": work, "PATH": os.defpath},
@@ -78,13 +78,14 @@ def media_info(args):
 
 
 def media_range(info):
-    size = info.get("filesize")
-    if type(size) is not int or size < SAMPLE:
-        raise ProbeError("Для диагностики нужен поток известного размера не меньше 8 МиБ.")
+    size = info.get("filesize") or info.get("filesize_approx") or SAMPLE
+    if type(size) is not int or size <= 0:
+        size = SAMPLE
     url = urlsplit(info.get("url", ""))
     if url.scheme != "https" or not url.hostname or url.username or url.password:
         raise ProbeError("Нужна прямая HTTPS-ссылка на медиапоток.")
-    start = secrets.randbelow(size - SAMPLE + 1)
+    chunk = min(SAMPLE, size)
+    start = secrets.randbelow(max(1, size - chunk + 1))
     return url, start, size
 
 
