@@ -424,7 +424,7 @@ class BuilderPanel:
         self.worker_count = Adw.ComboRow(title="Кандидатов одновременно",
                                          subtitle="Освободившийся исполнитель сразу берёт следующий вариант",
                                          model=Gtk.StringList.new(["1 · последовательно", "2", "4"]))
-        self.worker_count.set_selected(1)
+        self.worker_count.set_selected(2)
         self.widget.add(self.worker_count)
         win.action_widgets.append(self.worker_count)
         self.progress_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -771,6 +771,19 @@ class BuilderPanel:
             elif kind == "@control_restored":
                 line = f'Сеть снова отвечает · повторяю запрос к {event["host"]}'
                 self.progress_label.set_label(line)
+            elif kind == "@retest":
+                grp = self.EVENT_GROUPS.get(
+                    event.get("group"), event.get("group", "")
+                )
+                line = (
+                    f'{grp} · Совместная проверка · '
+                    f'раунд {event["round"]} из {event["total"]} · '
+                    f'кандидат {event["index"]}'
+                )
+                self.progress_label.set_label(line)
+                self.progress.set_fraction(
+                    event["round"] / max(1, event["total"])
+                )
             elif kind == "@candidate_result":
                 self.pop_worker(("cand", event["index"]))
                 if event["ok"]:

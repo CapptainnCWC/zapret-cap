@@ -952,6 +952,18 @@ class Builder:
                     dns[host]["using_doh"] = True
                     measurements = alternatives
                     self.say("dns_choice", group=group, host=host, addresses=sorted(agreed))
+            if (group == "user" and not host.startswith("www.")
+                    and not any(m["metric"].get("ok") for m in measurements)):
+                www = "www." + host
+                w_ips = self.runtime.worker("resolve", hosts=[www]).get(www, [])
+                if w_ips:
+                    w_site = (www, site[1], site[2])
+                    w_meas = [self.baseline_evidence(group, data, ep)
+                              for ep in endpoints_for(w_site, w_ips)]
+                    if any(m["metric"].get("ok") for m in w_meas):
+                        measurements = w_meas
+                        self.say("dns_choice", group=group, host=host,
+                                 addresses=[ep[1] for ep in endpoints_for(w_site, w_ips)])
             data["endpoints"].extend(item["endpoint"] for item in measurements)
             data["baseline"].extend(measurements)
         if sites:
@@ -960,8 +972,17 @@ class Builder:
             alive = [item for item in data["baseline"]
                      if item["metric"].get("ok") or item["metric"].get("connect", 0) > 0]
             if alive:
-                data["baseline"] = alive
-                data["endpoints"] = [item["endpoint"] for item in alive]
+                by_host = {}
+                for it in alive:
+                    by_host.setdefault(it["endpoint"][0], it)
+                ok_it = [v for v in by_host.values() if v["metric"].get("ok")][:2]
+                bad_it = sorted(
+                    [v for v in by_host.values() if not v["metric"].get("ok")],
+                    key=lambda x: x["metric"].get("connect", 9.0),
+                )[:8]
+                picked = ok_it + bad_it
+                data["baseline"] = picked
+                data["endpoints"] = [item["endpoint"] for item in picked]
         tested = {item["endpoint"][0] for item in data["baseline"]}
         data["missing_targets"] = sorted(set(hosts) - tested)
         if not tested:
@@ -1078,11 +1099,14 @@ class Builder:
             return passed_count >= min_required, measurements
         return not any(sample["criterion"] for sample in measured), measurements
 
-    def integration(self, selected, log_name=None):
+    def integration(self, selected, log_name=None, *, check_media=True):
         self.trial(selected, debug=bool(log_name))
         results = {}
         self.last_regression = None
-        trial_groups = self.trial_media_groups(self.runtime, self.state["groups"])
+        trial_groups = (
+            self.trial_media_groups(self.runtime, self.state["groups"])
+            if check_media else self.state["groups"]
+        )
         for name, data in trial_groups.items():
             if name in {"youtube", QUIC_PHASE} and log_name and log_name.startswith("final-"):
                 self.state["groups"][name].update(required_missing=data["required_missing"],
@@ -1514,6 +1538,81 @@ class Builder:
             self.state["http3_confirmed"] = http3
         return True
 
+    def _graft_youtube_preset(self, failed_hosts):
+        groups = self.state["groups"]
+        yt = groups.get("youtube")
+        if not yt or yt["status"] != "search":
+            return
+        yt_ok_names = [
+            t["name"] for t in self.state.get("preset_trials", [])
+            if t.get("results", {}).get("youtube")
+            and all(t["results"]["youtube"].values())
+        ]
+        if not yt_ok_names:
+            return
+        all_presets = {}
+        for path in preset_paths(HOME):
+            all_presets[path.stem] = (path, None)
+        for name, content in legacy_presets(HOME).items():
+            all_presets[f"{name} (Zapret Cap)"] = (
+                HOME / "strategies" / f"{name}.conf", content
+            )
+        legacy_path = self.report / "legacy-preset.conf"
+        for name in yt_ok_names:
+            if name not in all_presets:
+                continue
+            self.runtime.check_cancel()
+            path, content = all_presets[name]
+            trial_path = path
+            if content is not None:
+                atomic_write(legacy_path, content)
+                trial_path = legacy_path
+            try:
+                self.runtime.engine("trial", trial_path)
+            except (Interrupted, MediaExpired):
+                raise
+            except BuildError:
+                continue
+            trial_groups = self.trial_media_groups(
+                self.runtime, groups
+            )
+            media_eps = [
+                ep for ep in trial_groups["youtube"]["endpoints"]
+                if ep[3] == "media"
+            ]
+            if not media_eps:
+                continue
+            media_ok = any(
+                self.runtime.probe(ep).get("ok")
+                for ep in media_eps[:3]
+            )
+            if not media_ok:
+                continue
+            prepared = ReadyStrategy(
+                path, domain_list, covers, content
+            )
+            filters = {}
+            for host in (
+                "https://youtube.com", "https://ytimg.com", "googlevideo.com"
+            ):
+                rule = prepared.scope(host, "https")
+                if rule:
+                    filters[host] = dict(
+                        rule, host=host, source=name
+                    )
+            if "googlevideo.com" in filters:
+                yt["preset_filters"] = filters
+                yt["preset_direct"] = sorted(
+                    {it["endpoint"][0] for it in yt["baseline"]}
+                    - failed_hosts.get("youtube", set())
+                )
+                yt["status"] = "grafted"
+                self.say(
+                    "preset_rule", group="youtube",
+                    host="googlevideo.com", name=name, ok=True,
+                )
+                return
+
     def assemble_presets(self, candidates, failed_hosts):
         groups = self.state["groups"]
         choices = {}
@@ -1556,6 +1655,7 @@ class Builder:
                 data["preset_direct"] = sorted({item["endpoint"][0] for item in data["baseline"]} - failed)
                 if all(any(covers(parent, host) for parent in accepted) for host in failed):
                     data["status"] = "grafted"
+        self._graft_youtube_preset(failed_hosts)
 
     def record_fallback(self, family, sections, blobs, source):
         if not sections:
@@ -1634,12 +1734,13 @@ class Builder:
             for transport in ("tcp", "udp")}
         self.say("stage", name="ipset_fallback")
         for transport, candidates in self.state.get("fallback_pool", {}).items():
-            for index, candidate in enumerate(candidates.values(), 1):
+            pool = list(candidates.values())[:30]
+            for index, candidate in enumerate(pool, 1):
                 best = self.state["fallback_rules"].get(transport, {}).get("coverage", 0)
                 if best >= self.state["fallback_totals"][transport]:
                     break
                 self.runtime.check_cancel()
-                self.say("fallback_candidate", transport=transport, index=index, total=len(candidates),
+                self.say("fallback_candidate", transport=transport, index=index, total=len(pool),
                          source=candidate["source"])
                 self.compare_fallback(transport, candidate, targets)
         self.save()
@@ -1846,7 +1947,7 @@ class Builder:
             host, _, path, kind = item["endpoint"]
             return host, path, kind
 
-        if {target(item) for item in ipv4} != {target(item) for item in targets["baseline"]}:
+        if {target(item) for item in ipv4} != {target(item) for item in static}:
             return [], targets
         return [item["endpoint"] for item in ipv4], dict(targets, baseline=ipv4,
                                                          endpoints=[item["endpoint"] for item in ipv4])
@@ -1855,13 +1956,18 @@ class Builder:
         pending = pending_targets(data)
         scores = data.setdefault("retests", {})
         indexes = winners[:3]
-        for turn in range(STABLE):
+        total_turns = 4 if group == "dpi" else STABLE
+        for turn in range(total_turns):
             round_indexes = indexes.copy()
             random.Random(f'{self.state["id"]}:{group}:{turn}').shuffle(round_indexes)
             for index in round_indexes:
                 results = scores.setdefault(str(index), [])
                 if len(results) > turn or False in results:
                     continue
+                self.say(
+                    "retest", group=group, index=index + 1,
+                    round=turn + 1, total=total_turns,
+                )
                 self.trial(dict(selected, **{group: data["queue"][index]}))
                 current = pending
                 if group in {"youtube", QUIC_PHASE}:
@@ -1870,14 +1976,57 @@ class Builder:
                     results.append(False)
                     self.save()
                     continue
-                endpoint = current["endpoints"][turn % len(current["endpoints"])]
-                refs = [item["metric"] for item in data["baseline"]
-                        if item["endpoint"][3] == endpoint[3] and item["metric"].get("ok")]
-                reference = refs[0] if refs else data.get("external_reference", {})
-                baseline = next((item["metric"] for item in pending["baseline"] if item["endpoint"] == endpoint), {})
-                sample = self.checked_probe(data, endpoint, baseline=baseline)
-                problem = metric_problem(sample, reference, endpoint[3])
-                results.append(problem is None or problem in DPI_UNASSESSABLE)
+                if group == "dpi":
+                    rng = random.Random(
+                        f'{self.state["id"]}:dpi:{turn}:{index}'
+                    )
+                    batch = rng.sample(
+                        current["endpoints"],
+                        min(5, len(current["endpoints"])),
+                    )
+                    passed_turn = 0
+                    for ep in batch:
+                        base = next(
+                            (it["metric"] for it in pending["baseline"]
+                             if it["endpoint"] == ep), {},
+                        )
+                        smp = self.checked_probe(
+                            data, ep, baseline=base
+                        )
+                        prb = metric_problem(
+                            smp, data.get("external_reference", {}), ep[3]
+                        )
+                        if prb is None:
+                            passed_turn += 1
+                    results.append(
+                        passed_turn >= max(1, len(batch) // 2)
+                    )
+                else:
+                    endpoint = current["endpoints"][
+                        turn % len(current["endpoints"])
+                    ]
+                    refs = [
+                        item["metric"] for item in data["baseline"]
+                        if item["endpoint"][3] == endpoint[3]
+                        and item["metric"].get("ok")
+                    ]
+                    reference = (
+                        refs[0] if refs
+                        else data.get("external_reference", {})
+                    )
+                    baseline = next(
+                        (item["metric"] for item in pending["baseline"]
+                         if item["endpoint"] == endpoint), {},
+                    )
+                    sample = self.checked_probe(
+                        data, endpoint, baseline=baseline
+                    )
+                    problem = metric_problem(
+                        sample, reference, endpoint[3]
+                    )
+                    results.append(
+                        problem is None or problem in DPI_UNASSESSABLE
+                    )
                 self.save()
         return [index for index in winners if False not in scores.get(str(index), [])]
 
@@ -1996,8 +2145,35 @@ class Builder:
                     considered.update(finalists)
                 if not pending:
                     break
-                self.screen_catalogue(group, data, selected, pending, tested)
+                batch = pending[:40] if group == "user" else pending
+                self.screen_catalogue(group, data, selected, batch, tested)
                 pending = [index for index in pending if index not in tested]
+                if (group == "user" and len(tested) >= 40
+                        and not any(tested.values())):
+                    ok_hosts = set()
+                    for idx, passed in tested.items():
+                        af = self.candidate_dir / f"{group}-{idx + 1:03d}.json"
+                        if af.is_file():
+                            rs = json.loads(af.read_text(encoding="utf-8"))
+                            ok_hosts.update(
+                                s["endpoint"][0] for s in rs.get("stability", [])
+                                if s.get("ok") and not s.get("criterion")
+                            )
+                    all_h = {ep[0] for ep in pending_targets(data)["endpoints"]}
+                    dead = all_h - ok_hosts
+                    if dead and (ok_hosts or len(all_h) == 1):
+                        data["endpoints"] = [
+                            ep for ep in data["endpoints"] if ep[0] not in dead
+                        ]
+                        data["baseline"] = [
+                            it for it in data["baseline"]
+                            if it["endpoint"][0] not in dead
+                        ]
+                        data["missing_targets"] = sorted(
+                            set(data.get("missing_targets", [])) | dead
+                        )
+                        self.save()
+                        break
         if group == "dpi" and tested and not data.get("exhaustive"):
             unassessed = set()
             for index in tested:
@@ -2031,7 +2207,9 @@ class Builder:
 
     def qualify(self, group, data, selected, candidate):
         proposal = dict(selected, **{group: candidate})
-        if not self.integration(proposal):
+        if not self.integration(
+            proposal, check_media=group in {"youtube", QUIC_PHASE}
+        ):
             return False
         if group == QUIC_PHASE and not self.last_http3:
             return False
