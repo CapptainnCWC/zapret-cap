@@ -37,6 +37,7 @@ class FakeRuntime:
         self.stopped = False
         self.external_control = None
         self.quic_reference = None
+        self.quic = False
 
     def check_cancel(self):
         if self.stopped:
@@ -69,7 +70,7 @@ class FakeRuntime:
     def browser_prepare(self):
         return {"ok": False, "error": "fixture has no browser"}
 
-    def youtube_targets(self, session, reuse=True):
+    def youtube_targets(self, session, reuse=True, trial=False):
         return {"youtube": [], cb.QUIC_PHASE: []}
 
     def worker(self, action, hosts):
@@ -212,6 +213,33 @@ class BuilderTest(unittest.TestCase):
         self.assertIn(f"--hostlist-domains=^{hosts[1]} --lua-desync=multisplit:pos=2", draft)
         self.assertEqual((self.builder.report / "auto-user.txt").read_text(), f"^{hosts[2]}\n")
 
+    def test_legacy_presets_are_fallback_candidates_and_only_stock_is_offered(self):
+        source = self.root / "strategies" / "general.conf"
+        source.write_text("PORTS_TCP=443\n--filter-tcp=443 --name=Web --lua-desync=multisplit:pos=1\n")
+        previous = "PORTS_TCP=443\n--filter-tcp=443 --lua-desync=multisplit:pos=2\n"
+        archive = source.parent / "legacy-presets.json"
+        archive.write_text(json.dumps({"general": previous}))
+        self.builder.new(("user",))
+        group = self.builder.state["groups"]["user"]
+        host = "www.example.org"
+        group.update(status="search", endpoints=[(host, "192.0.2.1", "/", "https")],
+                     baseline=[{"endpoint": (host, "192.0.2.1", "/", "https"), "metric": {"ok": False}}])
+        seen = []
+
+        def validate(*args, **kwargs):
+            trial = next(arguments[0] for action, arguments in reversed(self.runtime.calls) if action == "trial")
+            seen.append(trial.read_text())
+            return "--lua-desync=multisplit:pos=2" in seen[-1], []
+
+        with mock.patch.object(self.builder, "validate", side_effect=validate), \
+                mock.patch.object(self.builder, "assemble_presets") as assemble:
+            self.assertFalse(self.builder.try_presets())
+        self.assertEqual(seen, [source.read_text(), previous])
+        candidates, _ = assemble.call_args.args
+        self.assertIn("general (Zapret Cap)", candidates["user", host])
+        self.assertNotIn("offered_preset", self.builder.state)
+        self.assertEqual(cb.preset_paths(self.root), [source])
+
     def test_ipset_fallback_compares_tcp_and_udp_independently(self):
         self.builder.new(("user", cb.QUIC_PHASE))
         groups = self.builder.state["groups"]
@@ -228,6 +256,8 @@ class BuilderTest(unittest.TestCase):
             self.builder.record_fallback("quic", [["--payload=quic_initial", f"--lua-desync=fake:repeats={value}"]], [], source)
 
         def fake_probe(endpoint, action="probe"):
+            self.assertEqual(action, "reachability")
+            self.assertEqual(endpoint[2], "/")
             config = (self.root / "fallback.conf").read_text()
             self.assertIn(f"^{endpoint[0]}", config)
             if endpoint[3] == "https":
@@ -247,6 +277,37 @@ class BuilderTest(unittest.TestCase):
         self.assertIn("--hostlist-exclude=%LISTS%/list-exclude-user.txt", config)
         self.assertIn("--hostlist-exclude=%LISTS%/profile-user.txt", config)
         self.assertIn("^one.example.org", config)
+
+    def test_optional_fallback_search_commits_only_completed_improvements(self):
+        self.builder.new(("user",))
+        state = self.builder.state
+        group = state["groups"]["user"]
+        group.update(selected=RULES[0], endpoints=[(f"h{i}.example", "192.0.2.1", "/", "media")
+                                                  for i in range(3)])
+        candidate = dict(source="initial", sections=[["--payload=tls_client_hello"]], blobs=[], families=["https"])
+        state.update(save_pending=True, status="ready", fallback_cursor={}, fallback_exhausted=[],
+                     fallback_rules={"tcp": dict(candidate, coverage=1, passed_families=["https"])},
+                     fallback_totals={"tcp": 3})
+        self.assertEqual(list(self.builder.fallback_targets()), ["https"])
+        def trial(transport, rule, sites):
+            self.assertEqual(set(sites["https"]), {"h0.example", "h1.example", "h2.example"})
+            return dict(rule, coverage=2, passed_families=["https"])
+        with mock.patch.object(self.builder, "fallback_trial", side_effect=[None, cb.Interrupted("stop")]):
+            self.builder.improve_fallback()
+        self.assertEqual(state["fallback_cursor"]["tcp"], 1)
+        self.assertEqual(state["fallback_rules"]["tcp"]["coverage"], 1)
+        self.assertTrue(state["save_pending"])
+        self.assertIsNone(state["restore"])
+        self.builder.load()
+        with mock.patch.object(self.builder, "fallback_trial", side_effect=trial):
+            self.builder.improve_fallback()
+        self.assertEqual(self.builder.state["fallback_rules"]["tcp"]["coverage"], 2)
+        self.assertEqual(self.builder.state["fallback_cursor"]["tcp"], 2)
+        with mock.patch.object(self.builder, "fallback_trial") as retry:
+            self.builder.improve_fallback()
+        retry.assert_not_called()
+        self.assertFalse(cb.fallback_remaining(self.builder.state))
+        self.assertEqual(self.builder.state["groups"]["user"]["selected"], list(RULES[0]))
 
     def test_failed_apply_restores_and_removes_trial_publication(self):
         self.runtime.fail_apply = True
@@ -576,6 +637,57 @@ class BuilderTest(unittest.TestCase):
                 self.assertEqual(metrics[1]["criterion"], "target_response")
                 self.assertIsNone(metrics[-1]["criterion"])
 
+    def test_dpi_curl_outcomes_follow_completed_transfer_and_total_timeout(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            executable = Path(scratch) / "curl"
+            executable.write_text("""#!/usr/bin/python3
+import os, sys
+args = sys.argv
+assert args[args.index("--connect-timeout") + 1] == "3"
+assert args[args.index("--max-time") + 1] == "5"
+assert args[args.index("--range") + 1] == "0-65535"
+sys.stdout.buffer.write(b"x" * int(os.environ["BODY"]))
+sys.stderr.write(os.environ["STATS"])
+sys.exit(int(os.environ["EXIT"]))
+""")
+            executable.chmod(0o700)
+            for code, rc, sent, body, elapsed, expected in (
+                (403, 0, 65536, 152, 0.4, "ok"), (301, 0, 65536, 0, 0.3, "ok"),
+                (0, 28, 65536, 0, 5.01, "likely_blocked"), (0, 28, 0, 0, 3.0, "failed"),
+                (200, 28, 65536, 18432, 5.0, "failed"),
+            ):
+                stats = f"{code} 0.01 0.03 0.1 {sent} 1100 127.0.0.1 5555 {elapsed}"
+                with self.subTest(code=code, rc=rc, body=body), mock.patch.dict(
+                    os.environ, PATH=scratch, BODY=str(body), EXIT=str(rc), STATS=stats
+                ):
+                    result = probe.curl_probe("example.org", "192.0.2.1", "/", "dpi", scratch)
+                    self.assertEqual(result["dpi_status"], expected)
+                    self.assertEqual(result["elapsed"], elapsed)
+                    self.assertEqual(result["uploaded"], sent)
+                    problem = cb.metric_problem(result, dict(GOOD, speed=1e9), "dpi")
+                    self.assertEqual(problem, {"ok": None, "failed": "availability",
+                                               "likely_blocked": "likely_blocked"}[expected])
+
+    def test_http_discovery_after_first_preset_reuses_other_groups(self):
+        (self.root / "strategies" / "general.conf").write_text(
+            "PORTS_TCP=443\n--filter-tcp=443 --lua-desync=multisplit:pos=1\n")
+        self.builder.new(("user",))
+        data = self.builder.state["groups"]["user"]
+        self.builder.baseline("user", data)
+        def discover():
+            self.assertEqual(self.runtime.calls[-1][0], "pause")
+            self.builder.state["http_checked"] = True
+            ep = ["www.example.org", "192.0.2.1", "/", "http"]
+            self.builder.state["groups"][cb.HTTP_PHASE] = dict(
+                data, endpoints=[ep], baseline=[{"metric": GOOD, "endpoint": ep}])
+        with mock.patch.object(self.builder, "discover_http", side_effect=discover) as diagnostic, \
+                mock.patch.object(self.builder, "validate", return_value=(True, [])) as validate, \
+                mock.patch.object(self.builder, "verify_preset", return_value=True):
+            self.assertTrue(self.builder.try_presets())
+        diagnostic.assert_called_once()
+        self.assertEqual([call.args[0]["endpoints"][0][3] for call in validate.call_args_list], ["https", "http"])
+        self.assertEqual(len(self.builder.state["preset_trials"]), 1)
+
     def test_dpi_distinguishes_timeout_without_data_from_stalled_transfer(self):
         timeout = {"ok": False, "exit": 28, "bytes": 0}
         self.assertEqual(cb.metric_problem(timeout, {}, "dpi"), "target_timeout")
@@ -655,6 +767,43 @@ class BuilderTest(unittest.TestCase):
         self.assertIn("-user.txt", profile)
         self.assertIn(f"--lua-desync={RULES[0][0]}", profile)
         self.assertIn(f"--lua-desync={extended[1]}", profile)
+
+    def test_catalogue_stops_after_confirmed_comparison_window(self):
+        for first_accepted, expected in ((0, 4), (4, 8)):
+            with self.subTest(first_accepted=first_accepted):
+                self.builder.new(("user",))
+                data = self.builder.state["groups"]["user"]
+                ep = ("www.example.org", "192.0.2.1", "/", "https")
+                data.update(status="search", endpoints=[ep], baseline=[{"metric": GOOD, "endpoint": ep}],
+                            queue=[(f"candidate-{i}",) for i in range(100)])
+                def measure(group, data, selected, candidate, index, total):
+                    return {"ok": True, "args": candidate, "index": index,
+                            "stability": [dict(GOOD, endpoint=ep)]}
+                with mock.patch.object(self.builder, "measure", side_effect=measure) as calls, \
+                        mock.patch.object(self.builder, "retest", side_effect=lambda g, d, s, w: w), \
+                        mock.patch.object(self.builder, "integration", side_effect=lambda proposal:
+                                          proposal["user"] == data["queue"][first_accepted]):
+                    self.builder.search("user", data)
+                self.assertEqual(calls.call_count, expected)
+                self.assertEqual(data["selected"], data["queue"][first_accepted])
+
+    def test_public_dns_uses_external_resolvers_only_after_site_failure(self):
+        self.builder.new(("user",))
+        data = self.builder.state["groups"]["user"]
+        data["sites"] = [(host, "/", "https") for host in ("good.example", "bad.example")]
+        def worker(action, hosts):
+            if action == "resolve":
+                return {host: ["1.1.1.1"] for host in hosts}
+            self.assertEqual(hosts, ["bad.example"])
+            return {hosts[0]: {"google": ["8.8.8.8"], "cloudflare": ["8.8.8.8"]}}
+        def measure(ep, action="probe"):
+            return GOOD if ep[0] == "good.example" or ep[1] == "8.8.8.8" else {"ok": False}
+        with mock.patch.object(self.runtime, "worker", side_effect=worker) as calls, \
+                mock.patch.object(self.runtime, "probe", side_effect=measure):
+            self.builder.baseline("user", data)
+        self.assertEqual(calls.call_count, 2)
+        self.assertTrue(data["dns"]["bad.example"]["using_doh"])
+        self.assertEqual(data["status"], "healthy")
 
     def test_candidate_speed_comparison_ignores_different_response_sizes(self):
         endpoint = ["example.org", "192.0.2.1", "/", "https"]
@@ -747,13 +896,167 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(self.builder.state["groups"]["user"]["selected"], RULES[1])
         self.assertEqual(self.builder.state["groups"]["user"]["rejected"], [RULES[0]])
 
-    def test_browser_final_covers_three_modes_and_runs(self):
+    def test_empty_baseline_and_first_preset_do_not_disable_http3_for_next_preset(self):
+        for name in ("general", "general (ALT12)"):
+            (self.root / "strategies" / f"{name}.conf").write_text("PORTS_UDP=443\n")
         self.builder.new(("youtube",))
-        self.builder.state["browser_setup"] = {"ok": True}
-        self.runtime.browser = mock.Mock(return_value={"ok": True})
-        self.assertTrue(self.builder.check_browser("final"))
-        self.assertEqual([call.args[1] for call in self.runtime.browser.call_args_list],
-                         ["tcp"] * 3 + ["quic"] * 3 + ["standard"] * 3)
+        self.builder.refresh_media()
+        groups = self.builder.state["groups"]
+        for data in groups.values():
+            data.update(sites=[], status="incomplete", external_reference=GOOD)
+        discovered = []
+        host = "rr1.googlevideo.com"
+
+        def discover(session, reuse, trial):
+            self.assertFalse(reuse)
+            self.assertTrue(trial)
+            profile = self.runtime.calls[-1][1][0].stem
+            discovered.append(profile)
+            if profile == "general":
+                return {"youtube": [], cb.QUIC_PHASE: []}
+            return {"youtube": [(host, "v2", "media")], cb.QUIC_PHASE: [(host, "v2", "quic")]}
+
+        with mock.patch.object(self.runtime, "youtube_targets", side_effect=discover), \
+                mock.patch.object(self.runtime, "probe", wraps=self.runtime.probe) as probe_spy:
+            self.assertTrue(self.builder.try_presets())
+        self.assertEqual(discovered, ["general", "general (ALT12)"])
+        self.assertTrue(any(c.args[0][0] == host and c.args[0][3] == "quic" for c in probe_spy.call_args_list))
+        self.assertEqual(self.builder.state["offered_preset"], "general (ALT12)")
+
+    def test_preset_with_working_http3_preferred_over_tcp_only(self):
+        for name in ("general", "general (ALT12)"):
+            (self.root / "strategies" / f"{name}.conf").write_text("PORTS_UDP=443\n")
+        self.builder.new(("youtube",))
+        self.builder.refresh_media()
+        groups = self.builder.state["groups"]
+        for group, data in groups.items():
+            kind = "quic" if group == cb.QUIC_PHASE else "media"
+            ep = ["media.example.org", "192.0.2.1", "video", kind]
+            data.update(endpoints=[ep], baseline=[{"endpoint": ep, "metric": GOOD}],
+                        status="healthy", required_missing=False)
+
+        def validate(data, *args, **kwargs):
+            name = self.runtime.calls[-1][1][0].stem
+            return data["endpoints"][0][3] != "quic" or name == "general (ALT12)", []
+
+        with mock.patch.object(self.builder, "trial_media_groups", return_value=groups), \
+                mock.patch.object(self.builder, "validate", side_effect=validate):
+            self.assertTrue(self.builder.try_presets())
+        self.assertEqual(self.builder.state["offered_preset"], "general (ALT12)")
+
+    def test_udp_domain_rules_include_google_in_stock_and_archive(self):
+        profiles = {p.name: p.read_text() for p in cb.preset_paths(ROOT)}
+        profiles.update({name + " (archive)": content for name, content in cb.legacy_presets(ROOT).items()})
+        for name, content in profiles.items():
+            sections = [section for section in content.split("--new")
+                        if "--hostlist=%LISTS%/list-general.txt" in section.split()
+                        and {"--filter-udp=443", "--filter-l7=quic"}.intersection(section.split())]
+            with self.subTest(profile=name):
+                self.assertTrue(sections)
+                for section in sections:
+                    self.assertIn("--hostlist=%LISTS%/list-google.txt", section.split())
+
+    def test_quic_search_after_tcp_selection_with_empty_baseline(self):
+        self.builder.new(("youtube",))
+        self.builder.refresh_media()
+        groups = self.builder.state["groups"]
+        groups["youtube"].update(selected=RULES[0], status="selected")
+        self.runtime.quic = True
+        attempted = []
+
+        def screen(group, data, selected, indexes, tested):
+            self.assertEqual(selected["youtube"], RULES[0])
+            attempted.extend(indexes)
+            tested.update(dict.fromkeys(indexes, False))
+
+        with mock.patch.object(self.builder, "screen_catalogue", side_effect=screen), \
+                mock.patch.object(self.builder, "exhaustive_search", side_effect=AssertionError):
+            self.builder.search_groups()
+        self.assertCountEqual(attempted, range(len(RULES)))
+        self.assertEqual(groups[cb.QUIC_PHASE]["status"], "exhausted")
+        self.assertEqual(self.builder.selected(), {"youtube": RULES[0]})
+
+    def test_http3_report_prefers_final_transfer_over_empty_baseline(self):
+        self.builder.new(("youtube",))
+        self.builder.refresh_media()
+        data = self.builder.state["groups"][cb.QUIC_PHASE]
+        data.update(status="incomplete", required_missing=True)
+        self.builder.state["http3_confirmed"] = True
+        self.builder.write_report()
+        section = (self.builder.report / "report.md").read_text().split("## YouTube · HTTP/3")[1]
+        self.assertIn("Результат — загрузка подтверждена", section)
+        self.assertNotIn("incomplete", section)
+        self.assertNotIn("Нет подходящих метаданных", section)
+
+    def test_udp_candidate_requires_successful_http3_on_combined_profile(self):
+        self.builder.new(("youtube",))
+        self.builder.refresh_media()
+        data = self.builder.state["groups"][cb.QUIC_PHASE]
+        data["required_missing"] = False
+        with mock.patch.object(self.builder, "integration", return_value=True):
+            self.builder.last_http3 = False
+            self.assertFalse(self.builder.qualify(cb.QUIC_PHASE, data, {}, RULES[0]))
+            self.builder.last_http3 = True
+            self.assertTrue(self.builder.qualify(cb.QUIC_PHASE, data, {}, RULES[0]))
+        self.assertEqual(data["selected"], RULES[0])
+
+    def test_udp_screen_uses_fresh_address_once_before_stability_checks(self):
+        self.builder.new(("youtube",))
+        self.builder.refresh_media()
+        groups = self.builder.state["groups"]
+        host = "rr1.googlevideo.com"
+        sites = {"youtube": [(host, "v", "media")], cb.QUIC_PHASE: [(host, "v", "quic")]}
+        with mock.patch.object(self.runtime, "youtube_targets", return_value=sites), \
+                mock.patch.object(self.builder, "trial"), \
+                mock.patch.object(self.runtime, "probe", return_value=GOOD) as probe_spy:
+            result = self.builder.measure(cb.QUIC_PHASE, groups[cb.QUIC_PHASE], {}, RULES[0], 0, 1)
+        self.assertTrue(result["ok"])
+        self.assertEqual(probe_spy.call_count, 3)
+        self.assertEqual(len({entry["endpoint"][1] for entry in result["stability"]}), 3)
+
+    def test_ready_preset_with_unavailable_or_failing_quic(self):
+        (self.root / "strategies/general.conf").write_text("PORTS_TCP=443\n")
+        for endpoints in ([], [["media.example.org", "192.0.2.1", "/", "quic"]]):
+            with self.subTest(endpoints=endpoints):
+                self.builder.new(("user",))
+                groups = self.builder.state["groups"]
+                site = ["www.example.org", "192.0.2.2", "/", "https"]
+                groups["user"].update(endpoints=[site], status="healthy",
+                                      baseline=[{"endpoint": site, "metric": GOOD}])
+                groups[cb.QUIC_PHASE] = dict(groups["user"], endpoints=endpoints, required_missing=not endpoints,
+                                             status="incomplete")
+                self.builder.state["http_checked"] = True
+                def validate(data, *args, **kwargs):
+                    return data["endpoints"] == groups["user"]["endpoints"], []
+                with mock.patch.object(self.builder, "validate", side_effect=validate):
+                    self.assertTrue(self.builder.try_presets())
+                self.assertEqual(self.builder.state["offered_preset"], "general")
+
+    def test_final_video_reply_is_separate_from_transport(self):
+        self.builder.new(("youtube",))
+        self.builder.state["http3_confirmed"] = True
+        for code, result in [(b"1", "passed"), (b"0", "short"), (b"?", "unknown"), (b"", "unknown")]:
+            read, write = os.pipe()
+            self.addCleanup(os.close, read)
+            self.builder.video_fd = read
+            os.write(write, code)
+            os.close(write)
+            self.builder.confirm_video()
+            self.assertEqual(self.builder.state["video_result"], result)
+            self.assertTrue(self.builder.state["http3_confirmed"])
+
+    def test_cancel_during_final_video(self):
+        self.builder.new(("youtube",))
+        self.builder.video_fd = 0
+        self.runtime.stopped = True
+        with self.assertRaises(cb.Interrupted):
+            self.builder.confirm_video()
+
+    def test_network_search_does_not_prepare_a_headless_player(self):
+        self.builder.new(("youtube",))
+        with mock.patch.object(self.runtime, "browser_prepare", side_effect=AssertionError):
+            self.builder.refresh_media()
+        self.assertNotIn("browser_setup", self.builder.state)
 
     def test_http_phase_requires_port_80_and_distinct_filter(self):
         group = cb.HTTP_PHASE
@@ -772,10 +1075,10 @@ class BuilderTest(unittest.TestCase):
         self.assertIn("--ipset-ip=192.0.2.1 --payload=all", config)
         self.assertNotIn("192.0.2.2", config)
 
-    def test_discord_voice_matches_flowseal_default(self):
+    def test_discord_voice_matches_legacy_default(self):
         data = {"baseline": [], "domains": ["discord.com"]}
         config = cb.render_profile({"groups": {"discord": data}}, {"discord": RULES[0]}, "%PROFILE%/auto")
-        self.assertIn(cb.DISCORD_VOICE, (ROOT / "strategies/general.conf").read_text())
+        self.assertIn(cb.DISCORD_VOICE, cb.legacy_presets(ROOT)["general"])
         self.assertIn(cb.DISCORD_VOICE, config)
         self.assertIn("PORTS_UDP=19294-19344,50000-50100", config)
 

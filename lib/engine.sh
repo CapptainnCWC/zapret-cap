@@ -93,25 +93,31 @@ engine_refresh_direct_ips()
 {
 	local tmp source="$LISTS_DIR/list-exclude-user.txt" dest="$RUN_DIR/direct-ipset.txt"
 	if [ "${1:-}" != force ] && [ "$dest" -nt "$source" ] &&
-		[ -n "$(find "$dest" -mmin -1 -print 2>/dev/null)" ]; then
+		[ -n "$(find "$dest" -mmin -15 -print 2>/dev/null)" ]; then
 		return 0
 	fi
 	mkdir -p "$RUN_DIR" || return 1
 	tmp="$(mktemp "$RUN_DIR/direct-ipset.XXXXXX")" || return 1
-	if python3 -I "$Z_HOME/lib/direct_domains.py" "$source" > "$tmp" &&
+	if timeout 10 python3 -I "$Z_HOME/lib/direct_domains.py" "$source" > "$tmp" 2>/dev/null &&
 		chmod 644 "$tmp" && mv -f "$tmp" "$dest"; then
 		return 0
 	fi
 	rm -f -- "$tmp"
-	err "Не удалось обновить IP-адреса списка «Без обхода»."
-	return 1
+	if [ -f "$dest" ]; then
+		touch "$dest"
+		return 0
+	fi
+	: > "$dest" && chmod 644 "$dest"
+	return 0
 }
+
 
 strategy_add_general_game_filter()
 {
-	local source="$STRATEGIES_DIR/general.conf" line token words blob arg duplicate
+	local source line token words blob arg duplicate
 	local -a blobs=() rules=()
 	local tcp=0 udp=0
+	source="$(python3 -I "$Z_HOME/lib/builder_presets.py" "$Z_HOME")" || return 1
 	while IFS= read -r line || [ -n "$line" ]; do
 		case "$line" in
 			--blob=ACTIVE_GAME_UDP:*|--blob=tls_clienthello_4pda_to:*|--blob=zero_64:*)
@@ -129,7 +135,7 @@ strategy_add_general_game_filter()
 			strategy_subst "$token"
 			rules+=("$SUBST")
 		done
-	done < "$source"
+	done <<< "$source"
 	if [ "$tcp" != 1 ] || [ "$udp" != 1 ] || [ "${#blobs[@]}" != 3 ]; then
 		err "Не удалось загрузить игровой фильтр из стратегии General."
 		return 1

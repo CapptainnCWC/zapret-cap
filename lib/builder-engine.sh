@@ -77,7 +77,6 @@ case "$1" in
 		;;
 	apply)
 		# Обычное применение стратегии без фоновой проверки обновлений из сборщика.
-		update_check_background() { :; }
 		service_apply "$2"
 		;;
 	*) exit 2 ;;

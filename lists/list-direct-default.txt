@@ -342,3 +342,7 @@ yastatic-net.ru
 yookassa.ru
 yota.ru
 zvuk.com
+
+# Direct exclusions migrated
+msftconnecttest.com
+msftncsi.com

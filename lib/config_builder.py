@@ -1,6 +1,6 @@
 """Persistent TCP configuration search for Zapret Cap on Linux."""
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import contextlib
 import datetime
 import fcntl
@@ -16,6 +16,7 @@ import random
 import re
 import shutil
 import signal
+import select
 import statistics
 import stat
 import subprocess
@@ -27,7 +28,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import builder_search_space
-from builder_presets import PROTOCOLS, ReadyStrategy, option, preset_paths
+from builder_presets import PROTOCOLS, ReadyStrategy, legacy_presets, option, preset_paths
 from builder_namespaces import IsolatedWorkers, IsolationError
 from strategy_profiles import PHASES as PHASE_ORDER, ProfileError, Profiles, atomic_write
 
@@ -38,12 +39,10 @@ HTTP_PHASE = "user-http"
 VIDEOS = ("aqz-KE-bpKQ", "YE7VzlLtp-4", "eRsGyueVLvQ")
 LABELS = {"youtube": "YouTube", QUIC_PHASE: "YouTube · HTTP/3", "discord": "Discord", "dpi": "Тест 16–20 КБ", "user": "Пользовательские домены", HTTP_PHASE: "Пользовательские домены · HTTP"}
 CATALOG_VERSION = 4
-PROBE_REVISION = 6
+PROBE_REVISION = 10
 QUICK = 3
 STABLE = 10
 FINAL_CYCLES = 2
-BROWSER_RUNS = 3
-BROWSER_MODES = ("tcp", "quic", "standard")
 COOLDOWN = 12
 DPI_UNASSESSABLE = {"target_response", "target_no_data"}
 MIN_MEDIA_LIFETIME = 600
@@ -52,6 +51,7 @@ REFERENCE = ("speed.cloudflare.com", "/__down?bytes=8388608", "reference")
 USER_SAMPLE = 12
 MAX_IPS_PER_HOST = 3
 BASELINE_WORKERS = 4
+LIGHT_PROBES = {"https", "http", "http-case", "ws", "dpi"}
 DEFAULT_CANDIDATE_WORKERS = 2
 EXHAUSTIVE_COMPARISON = 4
 PAUSE_RESOLUTION = 0.25
@@ -163,7 +163,8 @@ def complexity(candidate):
 
 def probe_event(endpoint, metric, **details):
     host, address, _, protocol = endpoint
-    fields = ("ok", "code", "exit", "bytes", "handshake", "ttfb", "gap", "speed", "criterion", "network_waits")
+    fields = ("ok", "code", "exit", "bytes", "handshake", "ttfb", "gap", "speed", "criterion", "network_waits",
+              "dpi_status", "uploaded", "elapsed")
     result = {field: metric[field] for field in fields if field in metric}
     error = metric.get("error")
     if isinstance(error, str) and re.fullmatch(r"[\w-]{1,48}", error):
@@ -220,6 +221,8 @@ def dpi_no_data(sample):
 
 
 def metric_problem(sample, reference, kind=None):
+    if kind == "dpi" and "dpi_status" in sample:
+        return {"ok": None, "likely_blocked": "likely_blocked"}.get(sample["dpi_status"], "availability")
     if not sample.get("ok"):
         if kind == "dpi":
             if sample.get("code", 0) >= 300:
@@ -283,7 +286,8 @@ def target_subset(data, hosts, included=True):
 
 def pending_targets(data):
     covered = set(data.get("preset_filters", {})) | set(data.get("preset_direct", ()))
-    return target_subset(data, covered, included=False) if covered else data
+    hosts = {ep[0] for ep in data["endpoints"] if any(covers(parent, ep[0]) for parent in covered)}
+    return target_subset(data, hosts, included=False) if hosts else data
 
 
 def profile_domains(data):
@@ -294,7 +298,7 @@ def profile_domains(data):
 
 def reference_ready(group, data):
     return (group == HTTP_PHASE or bool(data.get("external_reference"))
-            or any(item["metric"].get("ok") and item["metric"].get("speed") for item in data["baseline"]))
+            or any(item["metric"].get("ok") and item["metric"].get("speed") for item in data.get("reference_baseline", data["baseline"])))
 
 
 def protocol_family(kind):
@@ -322,6 +326,12 @@ def generated_blobs(candidate, family):
         name = "tls_clienthello_www_google_com" if family == "https" else "quic_initial_www_google_com"
         blobs.append(f"--blob={name}:@%FAKE%/{name}.bin")
     return blobs
+
+
+def fallback_remaining(state):
+    return [transport for transport, total in state.get("fallback_totals", {}).items()
+            if state.get("fallback_rules", {}).get(transport, {}).get("coverage", 0) < total
+            and transport not in state.get("fallback_exhausted", ())]
 
 
 def fallback_config(state, prefix):
@@ -406,6 +416,29 @@ def render_profile(state, selected, prefix):
     return "\n".join(lines + sections[:-1] + fallback_config(state, prefix)) + "\n"
 
 
+def parallel_probes(jobs, function, workers, *, by_address=True):
+    """Yield indexed results, allowing one active reset/probe per destination IP."""
+    pending = list(enumerate(jobs))
+    active = {}
+    busy = set()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while pending or active:
+            remaining = []
+            for index, job in pending:
+                key = job[1] if by_address else index
+                if len(active) >= workers or key in busy:
+                    remaining.append((index, job))
+                    continue
+                busy.add(key)
+                active[pool.submit(function, job)] = (index, key)
+            pending = remaining
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                index, key = active.pop(future)
+                busy.remove(key)
+                yield index, future.result()
+
+
 class Runtime:
     def __init__(self, state_dir, run_dir):
         self.state_dir = state_dir
@@ -416,7 +449,6 @@ class Runtime:
         self.media = {}
         self.quic = False
         self.qlogs = None
-        self.chromium = None
         self.attachments = {}
         self.external_control = None
         self.quic_reference = None
@@ -490,7 +522,7 @@ class Runtime:
         fields = {}
         host, address, path, kind = endpoint
         qlog = None
-        if kind in {"media", "quic"}:
+        if action != "reachability" and kind in {"media", "quic"}:
             media = self.media.get(path)
             if media:
                 expires = parse_qs(urlsplit(media["url"]).query).get("expire", [""])[0]
@@ -533,10 +565,10 @@ class Runtime:
                 (directory / path.name).write_bytes(stream.read(16 * 1024 * 1024))
         path.unlink(missing_ok=True)
 
-    def youtube_targets(self, session, reuse=True):
+    def youtube_targets(self, session, reuse=True, trial=False):
         cache = self.state_dir / "builder/media.json"
         discovery = {}
-        if reuse:
+        if reuse and not trial:
             try:
                 saved = json.loads(cache.read_text(encoding="utf-8"))
                 if saved.get("session") == session and saved.get("expires", 0) > time.time() + MIN_MEDIA_LIFETIME:
@@ -545,13 +577,16 @@ class Runtime:
                 pass
         if not discovery:
             try:
-                discovery = self.worker("media", timeout=440, videos=VIDEOS, ytdlp_dir=str(self.state_dir / "yt-dlp"))
+                discovery = self.worker("media", timeout=90 if trial else 440, videos=VIDEOS, first_only=trial,
+                                        ytdlp_dir=str(self.state_dir / "yt-dlp"))
             except subprocess.TimeoutExpired:
+                self.media = {}
+                self.quic = False
                 return {"youtube": [], QUIC_PHASE: []}
             expiries = [parse_qs(urlsplit(info["url"]).query).get("expire", ["0"])[0]
                         for info in discovery.get("media", [])]
             expiries = [int(value) for value in expiries if value.isdecimal()]
-            if expiries and min(expiries) > time.time() + MIN_MEDIA_LIFETIME:
+            if not trial and expiries and min(expiries) > time.time() + MIN_MEDIA_LIFETIME:
                 atomic_write(cache, json.dumps({"session": session, "expires": min(expiries),
                                                 "discovery": discovery}), mode=0o600)
         self.media = {}
@@ -613,31 +648,6 @@ class Runtime:
         while time.monotonic() < until:
             self.check_cancel()
             time.sleep(min(0.25, max(0, until - time.monotonic())))
-
-    def browser_prepare(self):
-        cache = self.state_dir / "chromium"
-        cache.mkdir(mode=0o700, exist_ok=True)
-        user = pwd.getpwnam("nobody")
-        os.chown(cache, user.pw_uid, user.pw_gid, follow_symlinks=False)
-        try:
-            info = self.worker("browser_prepare", cache=str(cache), timeout=240)
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "Истекло время получения Chromium."}
-        self.chromium = info.get("binary")
-        return dict(info, ok=bool(self.chromium))
-
-    def browser(self, video, mode, log_dir):
-        filename = f"chromium-{mode}-{uuid.uuid4().hex}.net-log.json.gz"
-        path = self.work / "client" / filename
-        try:
-            result = self.worker("browser_probe", binary=self.chromium, mode=mode, video=video,
-                                 artifact=str(path), timeout=90)
-            result["netlog"] = filename if path.is_file() else None
-            return result
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "mode": mode, "error": "Истекло время прогона Chromium."}
-        finally:
-            self.store_artifact(path, log_dir)
 
     def check(self):
         for utility in ("setpriv", "curl", "ip"):
@@ -711,7 +721,9 @@ class Builder:
         self.state = None
         self.control_ready = False
         self.last_regression = None
+        self.last_http3 = False
         self.candidate_workers = workers
+        self.video_fd = None
 
     @property
     def report(self):
@@ -736,6 +748,15 @@ class Builder:
     def recheck_outdated_results(self, *, reconsider_selected=False):
         if self.state.get("probe_revision") == PROBE_REVISION:
             return
+        dpi = self.state["groups"].get("dpi")
+        if dpi is not None:
+            self.state["groups"]["dpi"] = dict(sites=dpi["sites"], domains=dpi["domains"], baseline=[],
+                                                endpoints=[], tried=[], rejected=[], selected=None, status="pending")
+            for key in ("presets_done", "preset_trials", "fallback_pool", "fallback_rules"):
+                self.state.pop(key, None)
+        if "youtube" in self.state["groups"]:
+            for key in ("presets_done", "preset_trials"):
+                self.state.pop(key, None)
         for group, data in self.state["groups"].items():
             reevaluate = reconsider_selected and data["status"] == "selected"
             has_previous_trials = data["status"] in {"search", "exhausted"} and (data["tried"] or data.get("exhaustive"))
@@ -815,31 +836,15 @@ class Builder:
         return sample
 
     def baseline_map(self, group, step, jobs, function, *, address_independent=False, describe=None):
-        """Run independent jobs in waves. Emit progress even when a wave times out."""
         if not jobs:
             return []
-        indexed = list(enumerate(jobs))
         answers = [None] * len(jobs)
-        completed = 0
         self.say("diagnostic", group=group, step=step, completed=0, total=len(jobs))
-        with ThreadPoolExecutor(max_workers=BASELINE_WORKERS) as pool:
-            while indexed:
-                wave, remaining, addresses = [], [], set()
-                for entry in indexed:
-                    key = entry[1][1] if address_independent else entry[0]
-                    if len(wave) < BASELINE_WORKERS and key not in addresses:
-                        wave.append(entry)
-                        addresses.add(key)
-                    else:
-                        remaining.append(entry)
-                futures = {pool.submit(function, job): index for index, job in wave}
-                for future in as_completed(futures):
-                    index = futures[future]
-                    answer = answers[index] = future.result()
-                    completed += 1
-                    details = describe(jobs[index], answer) if describe else {}
-                    self.say("diagnostic", group=group, step=step, completed=completed, total=len(jobs), **details)
-                indexed = remaining
+        results = parallel_probes(jobs, function, BASELINE_WORKERS, by_address=address_independent)
+        for completed, (index, answer) in enumerate(results, 1):
+            answers[index] = answer
+            details = describe(jobs[index], answer) if describe else {}
+            self.say("diagnostic", group=group, step=step, completed=completed, total=len(jobs), **details)
         return answers
 
     def diagnostic_details(self, endpoint, metric):
@@ -867,6 +872,7 @@ class Builder:
             evidence["diagnosis"] = {
                 "target_response": "Ответ сервера не позволяет оценить замирание.",
                 "target_timeout": "Передача не началась. Замирание не подтверждено.",
+                "likely_blocked": "После отправки данных тело ответа не пришло до таймаута.",
                 "freeze": "Передача замирает после 16–20 КиБ.",
             }.get(problem, "Не удалось выполнить замер.")
         elif kind != "quic" and metric.get("exit") in (7, 28) and not metric.get("connect"):
@@ -884,12 +890,20 @@ class Builder:
         self.say("stage", group=group, name="baseline")
         hosts = list(dict.fromkeys(site[0] for site in data["sites"]))
         addresses = self.runtime.worker("resolve", hosts=hosts) if hosts else {}
-        providers_by_host = self.baseline_map(group, "dns", hosts, lambda host:
-                                              self.runtime.worker("doh", hosts=[host]).get(host, {}),
-                                              describe=lambda host, providers: {
-                                                  "host": host, "system": addresses.get(host, []), "doh": providers})
+        def lookup(host):
+            return self.runtime.worker("doh", hosts=[host]).get(host, {})
+
+        def lookup_hosts(names):
+            results = self.baseline_map(group, "dns", names, lookup, describe=lambda host, providers: {
+                "host": host, "system": addresses.get(host, []), "doh": providers})
+            return dict(zip(names, results))
+
+        suspect = [host for host in hosts if not any(ipaddress.ip_address(ip).is_global
+                                                     for ip in addresses.get(host, []))]
+        checked_dns = lookup_hosts(suspect)
         dns = {}
-        for host, providers in zip(hosts, providers_by_host):
+        for host in hosts:
+            providers = checked_dns.get(host, {})
             system = addresses.get(host, [])
             agreed = set(providers.get("cloudflare", [])) & set(providers.get("google", []))
             # Positive answers may differ legitimately on CDNs.
@@ -913,12 +927,20 @@ class Builder:
                                                                 self.baseline_probe, address_independent=True,
                                                                 describe=lambda endpoint, result:
                                                                 probe_event(endpoint, result[0], **result[1]))))
+        # Resolve public addresses independently only when the system's addresses
+        # fail every light probe for a site. Bulk transfers are evaluated below.
+        failed_hosts = list(dict.fromkeys(site[0] for site, endpoints in sites if endpoints
+                            and site[0] not in checked_dns and all(tuple(ep) in light_samples for ep in endpoints)
+                            and not any(light_samples[tuple(ep)][0].get("ok") for ep in endpoints)))
+        checked_dns.update(lookup_hosts(failed_hosts))
         for position, (site, endpoints) in enumerate(sites, 1):
             host = site[0]
             self.say("diagnostic", group=group, step="evidence", completed=position - 1, total=len(sites), host=host)
             measurements = [self.baseline_evidence(group, data, endpoint, light_samples.get(tuple(endpoint)))
                             for endpoint in endpoints]
-            providers = dns[host]["doh"]
+            if host not in checked_dns and not any(item["metric"].get("ok") for item in measurements):
+                checked_dns[host] = lookup(host)
+            providers = dns[host]["doh"] = checked_dns.get(host, {})
             agreed = set(providers.get("cloudflare", [])) & set(providers.get("google", []))
             if agreed and not (agreed & set(addresses.get(host, []))) and not any(item["metric"].get("ok") for item in measurements):
                 alternatives = [self.baseline_evidence(group, data, endpoint)
@@ -979,7 +1001,8 @@ class Builder:
         self.state["http_checked"] = True
         self.save()
 
-    def validate(self, data, count, min_ips, *, keep_going=False, isolated=None, allow_unassessable=False):
+    def validate(self, data, count, min_ips, *, keep_going=False, isolated=None, allow_unassessable=False,
+                 workers=1, initial_samples=None):
         evidence = data["baseline"]
         sites = {}
         for item in evidence:
@@ -1015,8 +1038,18 @@ class Builder:
                               if any(field in metric for metric in comparable)}
         measurements = []
         baseline = {tuple(item["endpoint"]): item["metric"] for item in evidence}
-        for endpoint in (probes * (1 + count // len(probes)))[:count]:
-            sample = self.checked_probe(data, endpoint, isolated=isolated, baseline=baseline[tuple(endpoint)])
+        jobs = (probes * (1 + count // len(probes)))[:count]
+        samples = [None] * len(jobs)
+        if workers > 1 and keep_going:
+            runtime = self.runtime if isolated is None else isolated
+            light = [i for i, ep in enumerate(jobs) if ep[3] in LIGHT_PROBES]
+            for index, sample in parallel_probes([jobs[i] for i in light], runtime.probe, workers):
+                samples[light[index]] = sample
+        elif initial_samples is not None:
+            cached = dict(initial_samples)
+            samples = [cached.pop(tuple(endpoint), None) for endpoint in jobs]
+        for endpoint, sample in zip(jobs, samples):
+            sample = self.checked_probe(data, endpoint, sample, isolated=isolated, baseline=baseline[tuple(endpoint)])
             reference = refs.get(tuple(endpoint), controls.get(endpoint[3], {}))
             if isolated is None and not reference and endpoint[3] == "http":
                 reference = next((item.get("http-case", {}) for item in evidence if item["endpoint"] == endpoint), {})
@@ -1034,25 +1067,47 @@ class Builder:
         self.trial(selected, debug=bool(log_name))
         results = {}
         self.last_regression = None
-        for name, data in self.state["groups"].items():
-            if name not in selected and data["status"] not in {"healthy", "grafted"}:
+        trial_groups = self.trial_media_groups(self.runtime, self.state["groups"])
+        for name, data in trial_groups.items():
+            if name in {"youtube", QUIC_PHASE} and log_name and log_name.startswith("final-"):
+                self.state["groups"][name].update(required_missing=data["required_missing"],
+                                                 missing_targets=data["missing_targets"])
+            if name != QUIC_PHASE and name not in selected and data["status"] not in {"healthy", "grafted"}:
                 covered = data.get("preset_filters", {})
                 if not covered:
                     continue
-                data = target_subset(data, covered)
+                hosts = {ep[0] for ep in data["endpoints"] if any(covers(h, ep[0]) for h in covered)}
+                data = target_subset(data, hosts)
             addresses = len({endpoint[1] for endpoint in data["endpoints"]})
             minimum = min(3, addresses) if name in selected else 1
             ok, measurements = self.validate(
                 data, max(STABLE, len(data["endpoints"])), minimum, keep_going=True,
-                allow_unassessable=name == "dpi",
+                allow_unassessable=name == "dpi", workers=BASELINE_WORKERS,
             )
             self.state["groups"][name]["unassessed"] = sorted({
                 (sample["endpoint"][0], sample["criterion"]) for sample in measurements
                 if sample["criterion"] in DPI_UNASSESSABLE
             })
             results[name] = {"ok": ok, "measurements": measurements}
-            if not ok and self.last_regression is None:
+            if name == QUIC_PHASE:
+                self.last_http3 = ok
+            if name != QUIC_PHASE and not ok and self.last_regression is None:
                 self.last_regression = name
+        if log_name and log_name.startswith("final-"):
+            by_domain = {}
+            for group, data in trial_groups.items():
+                if group == QUIC_PHASE:
+                    continue
+                checked = {}
+                for sample in results.get(group, {}).get("measurements", []):
+                    ep = tuple(sample["endpoint"])
+                    checked[ep] = checked.get(ep, True) and sample.get("ok") and not sample.get("criterion")
+                for ep in data["endpoints"]:
+                    host = ep[0]
+                    by_domain[host] = by_domain.get(host, True) and checked.get(tuple(ep), False)
+                for host in data.get("missing_targets", []):
+                    by_domain[host] = False
+            self.state["domains_score"] = [sum(map(bool, by_domain.values())), len(by_domain)]
         if log_name and (selected or preset_filters(self.state)):
             engine_log = self.runtime.run_dir / "nfqws2.log"
             if engine_log.is_file():
@@ -1060,69 +1115,119 @@ class Builder:
                     atomic_write(self.report / f"{log_name}.nfqws2.log", stream.read(16 * 1024 * 1024), mode=0o600)
         if log_name:
             atomic_write(self.report / f"{log_name}.json", json.dumps(results, ensure_ascii=False, indent=2) + "\n")
-        return all(item["ok"] for item in results.values())
+        return self.last_regression is None
 
-    def check_browser(self, name, modes=BROWSER_MODES, runs=BROWSER_RUNS):
-        if "youtube" not in self.state["groups"]:
-            return True
-        if not self.state.get("browser_setup", {}).get("ok"):
-            return False
-        self.say("stage", group="youtube", name="browser")
-        archive = self.report / "chromium"
-        archive.mkdir(exist_ok=True)
-        results = []
-        for mode in modes:
-            for attempt in range(runs):
-                self.runtime.check_cancel()
-                result = self.runtime.browser(VIDEOS[0], mode, archive)
-                results.append(result)
-                self.say("browser", mode=mode, attempt=attempt + 1, ok=result.get("ok", False))
-                atomic_write(archive / f"{name}.json", json.dumps(results, ensure_ascii=False, indent=2))
-                if not result.get("ok"):
-                    return False
-        return True
+    def pending_http_check(self):
+        return "user" in self.state["groups"] and not self.state.get("http_checked")
 
-    def try_presets(self):
+    def trial_media_groups(self, runtime, groups):
+        """Resolve the current CDN under the active strategy, keeping baseline measurements separate."""
+        if "youtube" not in groups:
+            return groups
+        sites = runtime.youtube_targets(self.state["id"], reuse=False, trial=True)
+        hosts = sorted({host for group_sites in sites.values() for host, _, _ in group_sites})
+        addresses = runtime.worker("resolve_media", hosts=hosts) if hosts else {}
+        updated = dict(groups)
+        excluded = domain_list(HOME / "lists/list-exclude.txt") | domain_list(HOME / "lists/list-exclude-user.txt")
+        for group, group_sites in sites.items():
+            if group not in groups:
+                continue
+            original = groups[group]
+            evidence = [item for item in original["baseline"] if item["endpoint"][3] not in {"media", "quic"}]
+            static_hosts = {item[0] for item in original["sites"] if item[2] not in {"media", "quic"}}
+            endpoints = [[host, ip, video, kind] for host, video, kind in group_sites
+                         if not any(covers(parent, host) for parent in excluded)
+                         for ip in addresses.get(host, [])[:MAX_IPS_PER_HOST]]
+            evidence.extend({"endpoint": ep, "metric": {}} for ep in endpoints)
+            updated[group] = dict(original, baseline=evidence, endpoints=[item["endpoint"] for item in evidence],
+                                  reference_baseline=original["baseline"], required_missing=not endpoints,
+                                  missing_targets=sorted(static_hosts - {item["endpoint"][0] for item in evidence}),
+                                  status="search" if endpoints and original["status"] == "incomplete" else original["status"])
+        if QUIC_PHASE in updated:
+            endpoints = updated[QUIC_PHASE]["endpoints"]
+            if endpoints:
+                detail = ", ".join(sorted({ep[0] for ep in endpoints}))
+            elif not hosts:
+                detail = "не удалось получить адрес видео из метаданных"
+            elif not sites.get(QUIC_PHASE):
+                detail = "проверка QUIC недоступна"
+            else:
+                detail = "нет пригодного IP-адреса после DNS и исключений"
+            self.say("media_target", detail=detail)
+        return updated
+
+    def try_presets(self, *, measured=None, candidates=None):
         groups = self.state["groups"]
         if self.state.get("presets_done"):
             return False
-        paths = preset_paths(HOME)
-        if not paths or not any(data["endpoints"] for data in groups.values()):
+        presets = [(path, None) for path in preset_paths(HOME)]
+        presets.extend((HOME / "strategies" / f"{name}.conf", content)
+                       for name, content in legacy_presets(HOME).items())
+        if not presets or ("youtube" not in groups and not any(data["endpoints"] for data in groups.values())):
             self.state["presets_done"] = True
             return False
         self.say("stage", name="presets")
         # A site is one hostname within a protocol phase. Every path and address
         # for it must pass before it can supply a domain rule.
-        targets = {group: {host: target_subset(data, {host}) for host in sorted({item[0] for item in data["endpoints"]})}
-                   for group, data in groups.items()}
         failed_hosts = {group: {item["endpoint"][0] for item in data["baseline"] if not item["metric"].get("ok")}
                         for group, data in groups.items() if data["status"] == "search"}
-        candidates = {}
+        if measured is None:
+            measured = {}
+            candidates = {}
         self.state["preset_trials"] = []
-        for path in paths:
+        legacy_path = self.report / "legacy-preset.conf"
+        fallback_preset = None
+        self.state.pop("tcp_fallback_preset", None)
+        for path, content in presets:
             self.runtime.check_cancel()
-            name = path.stem
+            name, trial_path = path.stem, path
+            if content is not None:
+                name = f"{name} (Zapret Cap)"
+                atomic_write(legacy_path, content)
+                trial_path = legacy_path
             self.say("preset", name=name)
-            outcomes = {}
+            outcomes = measured.setdefault(name, {})
             try:
-                self.runtime.engine("trial", path)
+                self.runtime.engine("trial", trial_path)
             except Interrupted:
                 raise
             except BuildError:
                 self.runtime.engine("pause")
                 self.say("preset_result", name=name, status="engine_error")
                 continue
-            prepared = ReadyStrategy(path, domain_list, covers)
+            trial_groups = self.trial_media_groups(self.runtime, groups)
+            targets = {group: {host: target_subset(data, {host}) for host in sorted({item[0] for item in data["endpoints"]})}
+                       for group, data in trial_groups.items()}
+            prepared = ReadyStrategy(path, domain_list, covers, content)
             for group, sites in targets.items():
+                if group in outcomes and group not in {"youtube", QUIC_PHASE}:
+                    continue
                 outcomes[group] = {}
+                initial_samples = {}
+                jobs = list(dict.fromkeys(tuple(ep) for data in sites.values()
+                                          for ep in data["endpoints"] if ep[3] in LIGHT_PROBES))
+                if len(jobs) > 1:
+                    for index, sample in parallel_probes(jobs, self.runtime.probe, BASELINE_WORKERS):
+                        initial_samples[jobs[index]] = sample
                 for host, data in sites.items():
-                    passed, metrics = self.validate(data, len(data["endpoints"]), 1, keep_going=True)
+                    passed, metrics = self.validate(data, len(data["endpoints"]), 1, keep_going=True,
+                                                    initial_samples=initial_samples)
                     outcomes[group][host] = passed
-                    if passed and host in failed_hosts.get(group, ()):
+                    media_host = group in {"youtube", QUIC_PHASE} and covers("googlevideo.com", host)
+                    if passed and (host in failed_hosts.get(group, ()) or media_host):
                         rule = prepared.scope(host, data["endpoints"][0][3])
+                        scope_host = host
+                        if media_host:
+                            parent = prepared.scope("googlevideo.com", data["endpoints"][0][3])
+                            if parent and rule and [line.replace("^" + host + " ", "^googlevideo.com ") for line in
+                                                    rule["sections"]] == parent["sections"]:
+                                scope_host = "googlevideo.com"
+                                rule = dict(parent, sections=[line.replace("--hostlist-domains=^googlevideo.com ",
+                                                                          "--hostlist-domains=googlevideo.com ")
+                                                              for line in parent["sections"]])
                         if rule:
-                            candidates.setdefault((group, host), {})[name] = {
-                                "args": [], "stability": metrics, "rule": dict(rule, host=host, source=name)}
+                            candidates.setdefault((group, scope_host), {})[name] = {
+                                "args": [], "stability": metrics, "rule": dict(rule, host=scope_host, source=name)}
                     if passed:
                         family = protocol_family(data["endpoints"][0][3])
                         scope = prepared.scope(host, family)
@@ -1134,33 +1239,85 @@ class Builder:
                 self.say("preset_target", name=name, group=group, passed=sum(outcomes[group].values()),
                          total=len(outcomes[group]), failed=[host for host, ok in outcomes[group].items() if not ok])
             self.state["preset_trials"].append({"name": name, "results": outcomes})
-            all_pass = all(sites and all(sites.values()) and not groups[group].get("required_missing")
-                           and not groups[group].get("missing_targets")
-                           and groups[group]["status"] != "incomplete" and reference_ready(group, groups[group])
-                           for group, sites in outcomes.items())
-            if all_pass and name not in self.state.get("dismissed_presets", []):
-                if self.verify_preset() and self.check_browser("preset"):
-                    self.state.update(status="preset_ready", offered_preset=name,
-                                      offered_digest=hashlib.sha256(path.read_bytes()).hexdigest(),
-                                      browser_verified=True if "youtube" in groups else None)
-                    self.say("preset_result", name=name, status="ready")
+            all_pass = all(sites and all(sites.values()) and not trial_groups[group].get("required_missing")
+                           and not trial_groups[group].get("missing_targets")
+                           and trial_groups[group]["status"] != "incomplete" and reference_ready(group, trial_groups[group])
+                           for group, sites in outcomes.items() if group != QUIC_PHASE)
+            if content is None and all_pass and name not in self.state.get("dismissed_presets", []):
+                if "youtube" in groups and QUIC_PHASE in groups and not (
+                        outcomes.get(QUIC_PHASE) and all(outcomes[QUIC_PHASE].values())):
+                    if fallback_preset is None:
+                        fallback_preset = path
+                    self.save()
+                    continue
+                if self.pending_http_check():
+                    self.runtime.engine("pause")
+                    self.discover_http()
+                    if HTTP_PHASE in groups:
+                        return self.try_presets(measured=measured, candidates=candidates)
+                    self.runtime.engine("trial", trial_path)
+                    trial_groups = self.trial_media_groups(self.runtime, groups)
+                if self.offer_preset(path, trial_groups, require_http3="youtube" in groups and QUIC_PHASE in groups):
                     return True
             self.save()
 
+        if self.pending_http_check():
+            self.runtime.engine("pause")
+            self.discover_http()
+            if HTTP_PHASE in groups:
+                return self.try_presets(measured=measured, candidates=candidates)
+        if fallback_preset is not None:
+            self.state["tcp_fallback_preset"] = fallback_preset.stem
         self.assemble_presets(candidates, failed_hosts)
         self.state["presets_done"] = True
         self.save()
         return False
 
-    def verify_preset(self):
+    def confirm_video(self):
+        # The GUI owns the desktop session. Only a fixed one-byte result crosses
+        # the privilege boundary, while the verified trial remains active.
+        self.state["browser_verified"] = None
+        self.state.pop("video_result", None)
+        if self.video_fd is None or "youtube" not in self.state["groups"]:
+            return
+        self.say("video_request")
+        deadline = time.monotonic() + 135
+        result = "timeout"
+        while time.monotonic() < deadline:
+            self.runtime.check_cancel()
+            if select.select([self.video_fd], [], [], 0.3)[0]:
+                code = os.read(self.video_fd, 1)
+                result = {b"1": "passed", b"0": "short"}.get(code, "unknown")
+                break
+        self.runtime.check_cancel()
+        self.state["video_result"] = result
+        self.state["browser_verified"] = {"passed": True, "short": False}.get(result)
+        self.say("video_result", result=result)
+
+    def offer_preset(self, path, groups, require_http3=False):
+        if not self.verify_preset(groups, require_http3=require_http3):
+            return False
+        self.confirm_video()
+        self.state.update(status="preset_ready", offered_preset=path.stem,
+                          offered_digest=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.say("preset_result", name=path.stem, status="ready")
+        return True
+
+    def verify_preset(self, groups, require_http3=False):
+        http3 = True
         for cycle in range(1, FINAL_CYCLES + 1):
             results = {}
-            for group, data in self.state["groups"].items():
-                passed, metrics = self.validate(data, max(STABLE, len(data["endpoints"])), 1, keep_going=True)
+            for group, data in groups.items():
+                passed, metrics = self.validate(data, max(STABLE, len(data["endpoints"])), 1,
+                                                keep_going=True, workers=BASELINE_WORKERS)
+                passed = passed and not data.get("required_missing", False)
                 results[group] = {"ok": passed, "measurements": metrics}
             atomic_write(self.report / f"final-{cycle}.json", json.dumps(results, ensure_ascii=False))
-            if not all(item["ok"] for item in results.values()):
+            http3 = http3 and results.get(QUIC_PHASE, {}).get("ok", False)
+            if not all(item["ok"] for group, item in results.items() if group != QUIC_PHASE or require_http3):
                 return False
+        if QUIC_PHASE in groups:
+            self.state["http3_confirmed"] = http3
         return True
 
     def assemble_presets(self, candidates, failed_hosts):
@@ -1188,9 +1345,11 @@ class Builder:
                     data.pop("preset_filters", None)
                 break
             pending = set()
+            current = self.trial_media_groups(self.runtime, groups)
             for group, data in groups.items():
                 for host, rule in data.get("preset_filters", {}).items():
-                    site = target_subset(data, {host})
+                    hosts = {ep[0] for ep in current[group]["endpoints"] if covers(host, ep[0])}
+                    site = target_subset(current[group], hosts)
                     passed, _ = self.validate(site, len(site["endpoints"]), 1)
                     if not passed:
                         pending.add((group, host))
@@ -1201,7 +1360,7 @@ class Builder:
             accepted = data.get("preset_filters", {})
             if accepted:
                 data["preset_direct"] = sorted({item["endpoint"][0] for item in data["baseline"]} - failed)
-                if not failed.difference(accepted):
+                if all(any(covers(parent, host) for parent in accepted) for host in failed):
                     data["status"] = "grafted"
 
     def record_fallback(self, family, sections, blobs, source):
@@ -1222,7 +1381,7 @@ class Builder:
         header = [f'PORTS_{transport.upper()}={",".join(map(str, sorted(ports)))}', *candidate["blobs"]]
         rules = []
         for family, sites in targets.items():
-            hosts = sorted({host for _, host, _ in sites})
+            hosts = sorted(sites)
             whitelist = "--hostlist-domains=" + ",".join("^" + host for host in hosts)
             for section in candidate["sections"]:
                 rules.append(fallback_rule(family, section, [whitelist]))
@@ -1235,51 +1394,136 @@ class Builder:
             self.runtime.engine("pause")
             return None
 
-        per_host, passed_families, measurements = {}, set(), []
-        for family, sites in targets.items():
-            for _, host, data in sites:
-                passed, metrics = self.validate(data, len(data["endpoints"]), 1)
-                per_host[host] = per_host.get(host, True) and passed
-                if passed:
-                    passed_families.add(family)
-                    measurements.extend(metrics)
-        return dict(candidate, args=[], stability=measurements, coverage=sum(per_host.values()),
-                    passed_families=sorted(passed_families))
+        jobs = [(host, address, "/", family) for family, hosts in targets.items()
+                for host, addresses in hosts.items() for address in addresses]
+        reached = set()
+        for index, sample in parallel_probes(jobs, lambda ep: self.runtime.probe(ep, action="reachability"),
+                                            BASELINE_WORKERS):
+            if sample.get("ok"):
+                host, _, _, family = jobs[index]
+                reached.add((host, family))
+        passed_families = {family for _, family in reached}
+        per_host = {}
+        for family, hosts in targets.items():
+            for host in hosts:
+                per_host[host] = per_host.get(host, True) and (host, family) in reached
+        return dict(candidate, coverage=sum(per_host.values()), passed_families=sorted(passed_families))
 
-    def select_fallback(self):
-        pool = self.state.get("fallback_pool", {})
-        if not pool or not (self.selected() or preset_filters(self.state)):
-            return
-        self.state["fallback_rules"] = {}
-        self.say("stage", name="ipset_fallback")
+    def fallback_targets(self):
         targets = {}
         for group, data in self.state["groups"].items():
-            keys = {(item[0], protocol_family(item[3])) for item in data["endpoints"]}
-            for host, family in sorted(keys):
-                site = target_subset(data, {host})
-                site["endpoints"] = [item for item in site["endpoints"] if protocol_family(item[3]) == family]
-                site["baseline"] = [item for item in site["baseline"] if protocol_family(item["endpoint"][3]) == family]
-                targets.setdefault(family, []).append((group, host, site))
-        for transport, candidates in pool.items():
-            measured = {}
-            for index, candidate in enumerate(candidates.values()):
+            endpoints = self.state.get("fallback_endpoints", {}).get(group, data["endpoints"])
+            for host, address, _, kind in endpoints:
+                hosts = targets.setdefault(protocol_family(kind), {})
+                addresses = hosts.setdefault(host, [])
+                if address not in addresses:
+                    addresses.append(address)
+        return targets
+
+    def select_fallback(self):
+        if not (self.selected() or preset_filters(self.state)):
+            return
+        groups = self.state["groups"]
+        if "youtube" in groups:
+            self.trial(self.selected())
+            current = self.trial_media_groups(self.runtime, groups)
+            self.state["fallback_endpoints"] = {
+                name: current[name]["endpoints"] for name in ("youtube", QUIC_PHASE) if name in current
+            }
+        targets = self.fallback_targets()
+        self.state["fallback_rules"] = {}
+        self.state["fallback_cursor"] = {}
+        self.state["fallback_exhausted"] = []
+        self.state["fallback_totals"] = {
+            transport: len({host for family, hosts in targets.items()
+                            if (family == "quic") == (transport == "udp") for host in hosts})
+            for transport in ("tcp", "udp")}
+        self.say("stage", name="ipset_fallback")
+        for transport, candidates in self.state.get("fallback_pool", {}).items():
+            for index, candidate in enumerate(candidates.values(), 1):
+                best = self.state["fallback_rules"].get(transport, {}).get("coverage", 0)
+                if best >= self.state["fallback_totals"][transport]:
+                    break
                 self.runtime.check_cancel()
-                sites = {family: targets[family] for family in candidate["families"]
-                         if family in targets and any(reference_ready(group, data) for group, _, data in targets[family])}
-                if not sites:
-                    continue
-                self.say("fallback_candidate", transport=transport, index=index + 1, total=len(candidates),
+                self.say("fallback_candidate", transport=transport, index=index, total=len(candidates),
                          source=candidate["source"])
-                result = self.fallback_trial(transport, candidate, sites)
-                if result and result["coverage"]:
-                    measured[index] = result
-            if measured:
-                coverage = max(result["coverage"] for result in measured.values())
-                finalists = {index: result for index, result in measured.items() if result["coverage"] == coverage}
-                order, _ = rank_candidates(finalists)
-                self.state["fallback_rules"][transport] = finalists[order[0]]
-                self.say("fallback_winner", transport=transport, source=finalists[order[0]]["source"], passed=coverage)
+                self.compare_fallback(transport, candidate, targets)
         self.save()
+
+    def compare_fallback(self, transport, candidate, targets):
+        unsupported_hosts = {host for family, hosts in targets.items()
+                             if (family == "quic") == (transport == "udp") and family not in candidate["families"]
+                             for host in hosts}
+        sites = {family: {h: ips for h, ips in targets[family].items() if h not in unsupported_hosts}
+                 for family in candidate["families"] if family in targets}
+        sites = {family: hosts for family, hosts in sites.items() if hosts}
+        best = self.state["fallback_rules"].get(transport, {}).get("coverage", 0)
+        if len({host for hosts in sites.values() for host in hosts}) <= best:
+            return False
+        result = self.fallback_trial(transport, candidate, sites)
+        if not result or result["coverage"] <= best:
+            return False
+        self.state["fallback_rules"][transport] = result
+        self.say("fallback_winner", transport=transport, source=candidate["source"], passed=result["coverage"])
+        return True
+
+    def more_fallbacks(self, transport, targets):
+        known = {(family, tuple(map(tuple, item["sections"])), tuple(sorted(item["blobs"])))
+                 for item in self.state.get("fallback_pool", {}).get(transport, {}).values()
+                 for family in item["families"]}
+        families = [f for f in targets if (f == "quic") == (transport == "udp")]
+        queues = []
+        for family in families:
+            phase = {"quic": QUIC_PHASE, "http": HTTP_PHASE}.get(family, "user")
+            queues.append(catalog([], phase))
+        for batch in zip_longest(*queues):
+            for family, args in zip(families, batch):
+                if not args or syn_candidate(args):
+                    continue
+                payload = PROTOCOLS.get(family, ("tcp", 443, "tls", "tls_client_hello"))[3]
+                options, blobs = generated_options(args, payload), generated_blobs(args, family)
+                key = (family, (tuple(options),), tuple(sorted(blobs)))
+                if key not in known:
+                    known.add(key)
+                    yield dict(source=" + ".join(args), sections=[options], blobs=blobs, families=[family])
+
+    def improve_fallback(self):
+        if not self.state.get("save_pending") or not fallback_remaining(self.state):
+            raise BuildError("Нет ожидающего сохранения профиля с неполным покрытием IPSet.")
+        targets = self.fallback_targets()
+        snapshot = self.runtime.engine("snapshot").splitlines()
+        if len(snapshot) != 6 or snapshot[2] == "@builder":
+            raise BuildError("Не удалось определить исходное состояние движка.")
+        self.state["restore"] = snapshot
+        self.save()
+        try:
+            queues = {}
+            cursors = self.state["fallback_cursor"]
+            for transport in fallback_remaining(self.state):
+                queues[transport] = islice(self.more_fallbacks(transport, targets), cursors.get(transport, 0), None)
+            while queues:
+                for transport in list(queues):
+                    self.runtime.check_cancel()
+                    candidate = next(queues[transport], None)
+                    if candidate is None:
+                        self.state["fallback_exhausted"].append(transport)
+                        del queues[transport]
+                    else:
+                        index = cursors.get(transport, 0) + 1
+                        self.say("fallback_search", transport=transport, index=index)
+                        improved = self.compare_fallback(transport, candidate, targets)
+                        cursors[transport] = index
+                        if improved:
+                            self.save()
+                            return
+                    self.save()
+        except Interrupted:
+            pass  # The cursor points to the last fully measured candidate.
+        finally:
+            self.restore_interrupted()
+            self.save()
+            atomic_write(self.report / "draft.conf", render_profile(self.state, self.selected(), "%PROFILE%/auto"))
+            self.write_report()
 
     def measure(self, group, data, selected, candidate, index, total):
         self.say("candidate", group=group, index=index + 1, total=total, args=list(candidate))
@@ -1293,10 +1537,21 @@ class Builder:
             result["error"] = str(exc)
             self.runtime.engine("pause")
         else:
-            pending = self.candidate_targets(data)
+            current = data
+            if group in {"youtube", QUIC_PHASE}:
+                groups = self.trial_media_groups(self.runtime, self.state["groups"])
+                current = groups[group]
+                quic = groups.get(QUIC_PHASE)
+                if quic and group != QUIC_PHASE:
+                    passed, metrics = self.validate(quic, len(quic["endpoints"]), 1, keep_going=True)
+                    result["http3"] = {"ok": passed, "measurements": metrics}
+                if current.get("required_missing"):
+                    result["error"] = "Не получен адрес медиасервера YouTube под этим кандидатом."
+            pending = self.candidate_targets(current)
+            count = len(pending["endpoints"])
             result["ok"], result["stability"] = self.validate(
-                pending, max(STABLE, len(pending["endpoints"])), 1, keep_going=True,
-                allow_unassessable=group == "dpi",
+                pending, count if group in {"youtube", QUIC_PHASE} else max(STABLE, count), 1, keep_going=True,
+                allow_unassessable=group == "dpi", workers=BASELINE_WORKERS,
             )
         self.report_candidate(group, result)
         return result
@@ -1346,7 +1601,7 @@ class Builder:
             self.trial(dict(selected, **{group: candidate}), runtime=lane)
             result["ok"], result["stability"] = self.validate(
                 data, len(data["endpoints"]), 1, keep_going=True, isolated=lane,
-                allow_unassessable=group == "dpi",
+                allow_unassessable=group == "dpi", workers=max(1, 8 // self.candidate_workers),
             )
         except (Interrupted, MediaExpired):
             raise
@@ -1411,7 +1666,14 @@ class Builder:
                 if len(results) > turn or False in results:
                     continue
                 self.trial(dict(selected, **{group: data["queue"][index]}))
-                endpoint = pending["endpoints"][turn % len(pending["endpoints"])]
+                current = pending
+                if group in {"youtube", QUIC_PHASE}:
+                    current = pending_targets(self.trial_media_groups(self.runtime, self.state["groups"])[group])
+                if not current["endpoints"]:
+                    results.append(False)
+                    self.save()
+                    continue
+                endpoint = current["endpoints"][turn % len(current["endpoints"])]
                 refs = [item["metric"] for item in data["baseline"]
                         if item["endpoint"][3] == endpoint[3] and item["metric"].get("ok")]
                 reference = refs[0] if refs else data.get("external_reference", {})
@@ -1424,7 +1686,7 @@ class Builder:
 
     @contextlib.contextmanager
     def screening_lanes(self, group, samples):
-        if self.candidate_workers <= 1:
+        if self.candidate_workers <= 1 or group in {"youtube", QUIC_PHASE}:
             yield []
             return
         if not samples:
@@ -1456,62 +1718,90 @@ class Builder:
         finally:
             isolated.close()
 
-    def search_initial_parallel(self, group, data, selected, eligible, tested):
-        pending = [(index, data["queue"][index]) for index in eligible if index not in tested]
-        if len(pending) < 2 or self.candidate_workers <= 1:
-            return False
-        samples, targets = self.isolated_targets(data)
-        retry = []
-        with self.screening_lanes(group, samples) as lanes:
-            if not lanes:
-                return False
-            for result in self.rolling_trials(lanes, iter(pending), group, targets, selected, len(data["queue"])):
-                index = result["index"]
-                if "error" in result:
-                    retry.append(index)
-                else:
-                    tested[index] = self.save_candidate(group, data, index, result)
-        for index in retry:
-            tested[index] = self.measure_candidate(group, data, selected, index)
-        return True
+    def screen_catalogue(self, group, data, selected, pending, tested):
+        """Keep lanes busy until a passing result has a small comparison window."""
+        remaining_comparisons = None
+
+        def record(index, passed):
+            nonlocal remaining_comparisons
+            tested[index] = passed
+            if remaining_comparisons is not None:
+                remaining_comparisons -= 1
+            elif passed:
+                remaining_comparisons = EXHAUSTIVE_COMPARISON - 1
+
+        def ready():
+            return remaining_comparisons is not None and remaining_comparisons <= 0
+
+        total = len(data["queue"])
+        if self.candidate_workers > 1 and len(pending) > 1:
+            samples, targets = self.isolated_targets(data)
+            with self.screening_lanes(group, samples) as lanes:
+                if lanes:
+                    jobs = ((index, data["queue"][index]) for index in pending)
+                    retry = []
+                    for result in self.rolling_trials(lanes, jobs, group, targets, selected, total, ready):
+                        index = result["index"]
+                        if "error" in result:
+                            retry.append(index)
+                        else:
+                            record(index, self.save_candidate(group, data, index, result))
+                    pending = retry
+        for index in pending:
+            if ready():
+                break
+            record(index, self.measure_candidate(group, data, selected, index))
 
     def search(self, group, data):
         if data["status"] != "search":
             return
         queue = data["queue"]
         rejected = {tuple(candidate) for candidate in data["rejected"]}
-        pending = pending_targets(data)
-        if not pending["endpoints"]:
+        if group != QUIC_PHASE and not pending_targets(data)["endpoints"]:
             data["status"] = "incomplete"
             self.save()
             return
         tested = {entry["index"]: entry["ok"] for entry in data["tried"]}
         selected = self.selected()
-        # Basic QUIC fragmentation includes a paired drop. Treat fake+fragment as a combination.
+        # Preserve persisted catalogue indices. Include both simple and compound
+        # rules early enough to compare their quality before accepting a profile.
         limit = 2 if group == QUIC_PHASE else 1
-        finalists = {}
-        for extended in (() if "exhaustive" in data else (False, True)):
+        tiers = ([], [])
+        allow_syn = bool(exclusive_ips(self.state, group))
+        for index, candidate in enumerate(queue):
+            if tuple(candidate) not in rejected and (allow_syn or not syn_candidate(candidate)):
+                tiers[len(candidate) > limit].append(index)
+        order = [index for pair in zip_longest(*tiers) for index in pair if index is not None]
+        pending = [index for index in order if index not in tested]
+        considered = set()
+        if "exhaustive" not in data:
             self.say("stage", group=group, name="quic" if group == QUIC_PHASE else "tcp")
-            eligible = [index for index, candidate in enumerate(queue)
-                        if (len(candidate) > limit) == extended and tuple(candidate) not in rejected
-                        and (not syn_candidate(candidate) or exclusive_ips(self.state, group))]
-            if not self.search_initial_parallel(group, data, selected, eligible, tested):
-                for index in eligible:
-                    if index not in tested:
-                        tested[index] = self.measure_candidate(group, data, selected, index)
-            for index in eligible:
-                if tested[index]:
-                    artifact = self.candidate_dir / f"{group}-{index + 1:03d}.json"
-                    finalists[index] = json.loads(artifact.read_text(encoding="utf-8"))
-        if finalists:
-            winners, quality = rank_candidates(finalists)
-            self.say("stage", group=group, name="integration")
-            for index in self.retest(group, data, selected, winners):
-                if self.qualify(group, data, selected, queue[index], f"{group}-{index + 1:03d}"):
-                    data["selection_metrics"] = quality[index]
-                    self.save()
-                    return
-        elif group == "dpi" and tested and not data.get("exhaustive"):
+            # Complete a partially recorded comparison window on resume.
+            if pending and any(tested.get(i) for i in order):
+                first_pass = next(i for i, index in enumerate(order) if tested.get(index))
+                window = [index for index in order[first_pass:first_pass + EXHAUSTIVE_COMPARISON]
+                          if index not in tested]
+                if window:
+                    self.screen_catalogue(group, data, selected, window, tested)
+                    pending = [index for index in pending if index not in tested]
+            while True:
+                finalists = {i: json.loads((self.candidate_dir / f"{group}-{i + 1:03d}.json").read_text())
+                             for i in order if tested.get(i) and i not in considered}
+                if finalists:
+                    winners, quality = rank_candidates(finalists)
+                    self.say("stage", group=group, name="integration")
+                    for offset in range(0, len(winners), 3):
+                        for index in self.retest(group, data, selected, winners[offset:offset + 3]):
+                            if self.qualify(group, data, selected, queue[index]):
+                                data["selection_metrics"] = quality[index]
+                                self.save()
+                                return
+                    considered.update(finalists)
+                if not pending:
+                    break
+                self.screen_catalogue(group, data, selected, pending, tested)
+                pending = [index for index in pending if index not in tested]
+        if group == "dpi" and tested and not data.get("exhaustive"):
             unassessed = set()
             for index in tested:
                 artifact = self.candidate_dir / f"{group}-{index + 1:03d}.json"
@@ -1523,20 +1813,19 @@ class Builder:
                 data.update(status="incomplete", unassessed=sorted(unassessed))
                 self.save()
                 return
-        if self.exhaustive_search(group, data, selected, rejected):
+        if group != QUIC_PHASE and self.exhaustive_search(group, data, selected, rejected):
             return
         data["status"] = "exhausted"
         self.save()
 
-    def qualify(self, group, data, selected, candidate, artifact):
+    def qualify(self, group, data, selected, candidate):
         proposal = dict(selected, **{group: candidate})
         if not self.integration(proposal):
             return False
-        if (group in {"youtube", QUIC_PHASE} and not data.get("required_missing")
-                and self.state.get("browser_setup", {}).get("ok")):
-            mode = "quic" if group == QUIC_PHASE else "tcp"
-            if not self.check_browser(artifact, (mode,), runs=1):
-                return False
+        if group == QUIC_PHASE and not self.last_http3:
+            return False
+        # Playback qualification belongs to the complete profile. A player
+        # rejection here would discard a working transport and restart search.
         data["selected"] = candidate
         data["status"] = "selected"
         return True
@@ -1588,7 +1877,7 @@ class Builder:
             for index in winners:
                 result = finalists[index]
                 artifact = f"{group}-full-{index + 1}"
-                if self.qualify(group, data, selected, result["args"], artifact):
+                if self.qualify(group, data, selected, result["args"]):
                     atomic_write(self.candidate_dir / f"{artifact}.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n")
                     data["selection_metrics"] = quality[index]
                     del ready[str(index)]
@@ -1707,15 +1996,12 @@ class Builder:
         group["required_missing"] = not gif
         self.save()
 
-    def refresh_media(self, prepare_browser=True):
+    def refresh_media(self, reuse_media=True):
         groups = self.state["groups"]
         if "youtube" not in groups:
             return
-        if prepare_browser:
-            self.say("stage", group="youtube", name="browser_setup")
-            self.state["browser_setup"] = self.runtime.browser_prepare()
         self.say("stage", group="youtube", name="media")
-        sites = self.runtime.youtube_targets(self.state["id"], reuse=prepare_browser)
+        sites = self.runtime.youtube_targets(self.state["id"], reuse=reuse_media)
         for name, targets in sites.items():
             if name not in groups:
                 groups[name] = {"domains": groups["youtube"]["domains"], "sites": [], "baseline": [],
@@ -1753,27 +2039,37 @@ class Builder:
         groups = self.state["groups"]
         for group, data in groups.items():
             self.say("target", group=group, label=LABELS[group])
-            self.search(group, data)
-            if group == "youtube" and data.get("required_missing") and data["selected"]:
+            if group == QUIC_PHASE:
+                if data.get("selected"):
+                    continue
                 self.trial(self.selected())
-                self.refresh_media(prepare_browser=False)
-                if not data.get("required_missing"):
-                    self.runtime.engine("pause")
-                    for name in ("youtube", QUIC_PHASE):
-                        self.baseline(name, groups[name])
-                    self.search(group, data)
+                current = self.trial_media_groups(self.runtime, groups)[group]
+                passed, _ = self.validate(current, len(current["endpoints"]), 1, keep_going=True)
+                if passed:
+                    continue
+                if not self.runtime.quic:
+                    continue
+                data.pop("preset_filters", None)
+                data.pop("preset_direct", None)
+                data.update(status="search", queue=catalog(data["baseline"], group))
+            self.search(group, data)
 
     def final_checks(self):
         while True:
             selected = self.selected()
             unassessed = {}
+            http3 = True
             self.say("stage", name="final")
             for cycle in range(1, FINAL_CYCLES + 1):
                 if not self.integration(selected, f"final-{cycle}"):
                     break
+                if QUIC_PHASE in self.state["groups"]:
+                    http3 = http3 and self.last_http3
                 for group, data in self.state["groups"].items():
                     unassessed.setdefault(group, set()).update(map(tuple, data.get("unassessed", ())))
             else:
+                if QUIC_PHASE in self.state["groups"]:
+                    self.state["http3_confirmed"] = http3
                 for group, missing in unassessed.items():
                     self.state["groups"][group]["unassessed"] = sorted(missing)
                 return selected
@@ -1791,6 +2087,8 @@ class Builder:
     def run(self, defer_save=False):
         try:
             self.runtime.check_cancel()
+            self.state.pop("video_result", None)
+            self.state["browser_verified"] = None
             self.refresh_dpi_targets()
             self.refresh_media()
             self.refresh_attachments()
@@ -1808,17 +2106,19 @@ class Builder:
             for group, data in self.state["groups"].items():
                 self.say("target", group=group, label=LABELS[group])
                 self.baseline(group, data)
-            self.discover_http()
             while True:
                 try:
                     if self.try_presets():
                         return
+                    if self.pending_http_check():
+                        self.runtime.engine("pause")
+                        self.discover_http()
                     self.search_groups()
                     self.select_fallback()
                     selected = self.final_checks()
                     break
                 except MediaExpired:
-                    self.refresh_media(prepare_browser=False)
+                    self.refresh_media(reuse_media=False)
                     self.runtime.engine("pause")
                     for phase in ("youtube", QUIC_PHASE):
                         if phase in self.state["groups"]:
@@ -1826,22 +2126,34 @@ class Builder:
             covered = {group for group, data in self.state["groups"].items() if data.get("preset_filters")}
             has_profile = bool(selected or covered)
             bad = {group for group, data in self.state["groups"].items()
-                   if data["status"] not in {"healthy", "selected", "grafted"} or data.get("required_missing")
-                   or data.get("missing_targets") or data.get("unassessed")}
+                   if group != QUIC_PHASE and (data["status"] not in {"healthy", "selected", "grafted"}
+                   or data.get("required_missing") or data.get("missing_targets") or data.get("unassessed"))}
             self.state.pop("qualification", None)
             self.runtime.check_cancel()
-            browser_ok = False if bad & {"youtube", QUIC_PHASE} else self.check_browser("final")
-            self.state["browser_verified"] = browser_ok if "youtube" in self.state["groups"] else None
+            fallback = self.state.get("tcp_fallback_preset")
+            if fallback and (bad or not self.state.get("http3_confirmed")):
+                path = HOME / "strategies" / f"{fallback}.conf"
+                try:
+                    self.runtime.engine("trial", path)
+                except Interrupted:
+                    raise
+                except BuildError:
+                    pass
+                else:
+                    if self.offer_preset(path, self.trial_media_groups(self.runtime, self.state["groups"])):
+                        return
+                self.trial(selected)
+            self.confirm_video()
             if has_profile:
                 draft = self.report / "draft.conf"
                 for group, data in self.state["groups"].items():
                     atomic_write(self.report / f"auto-{group}.txt", "\n".join(profile_domains(data)) + "\n")
                 atomic_write(draft, render_profile(self.state, selected, "%PROFILE%/auto"))
-            if bad or not browser_ok:
+            if bad:
                 self.state["status"] = "partial"
             elif not has_profile:
                 self.state["status"] = "healthy"
-            elif any(not reference_ready(group, self.state["groups"][group]) for group in set(selected) | covered):
+            elif any(not reference_ready(group, self.state["groups"][group]) for group in (set(selected) | covered) - {QUIC_PHASE}):
                 self.state["status"] = "partial"
                 self.state["qualification"] = "Нет успешного базового замера скорости для каждой выбранной группы."
             elif defer_save:
@@ -1969,7 +2281,10 @@ class Builder:
         if self.state["output"]:
             lines.extend([f'Создан профиль `{self.state.get("output_title") or self.state["output"]}`.', ""])
         if self.state.get("offered_preset"):
-            lines.extend([f'Готовая стратегия прошла проверку — {self.state["offered_preset"]}.', ""])
+            lines.extend([f'Готовая стратегия прошла сетевую проверку — {self.state["offered_preset"]}.', ""])
+        if "http3_confirmed" in self.state:
+            lines.extend(["YouTube HTTP/3 · " + ("загрузка подтверждена." if self.state["http3_confirmed"]
+                                                else "загрузка не подтверждена."), ""])
         for transport, rule in self.state.get("fallback_rules", {}).items():
             lines.append(f'- IPSet «Все» · {transport.upper()} · {rule["source"]} · прошло доменов {rule["coverage"]}.')
         for result in self.state.get("preset_trials", []):
@@ -1985,7 +2300,11 @@ class Builder:
             lines.extend([self.state["qualification"], ""])
         final_measurements = self.report_final_measurements()
         for group, data in self.state["groups"].items():
-            lines.extend([f"## {LABELS[group]}", "", f'Результат — {data["status"]}. Проверено вариантов — {len(data["tried"])}.',
+            final_http3 = group == QUIC_PHASE and "http3_confirmed" in self.state
+            result = data["status"]
+            if final_http3:
+                result = "загрузка подтверждена" if self.state["http3_confirmed"] else "загрузка не подтверждена"
+            lines.extend([f"## {LABELS[group]}", "", f'Результат — {result}. Проверено вариантов — {len(data["tried"])}.',
                           f'Выбранные параметры — {", ".join(data["selected"] or []) or "—"}.', ""])
             if data.get("exhaustive"):
                 full = data["exhaustive"]
@@ -2012,16 +2331,16 @@ class Builder:
                     summary += f' Скорость на сопоставимых ответах: {metrics["relative_speed"]:.0%} от лучшей.'
                 lines.extend([summary, ""])
             if group == "youtube":
-                setup = self.state.get("browser_setup", {})
-                if not setup.get("ok"):
-                    lines.extend([setup.get("error", "Chromium недоступен."), ""])
-                elif self.state.get("browser_verified"):
-                    lines.extend(["Chromium прошёл проверки TCP, QUIC и штатного режима.", ""])
-                else:
-                    lines.extend(["Проверка Chromium не подтверждена. Подробности в каталоге chromium.", ""])
+                message = {
+                    "passed": "По данным медиаплеера видео шло непрерывно 60 секунд.",
+                    "short": "Плеер не подтвердил 60 секунд непрерывного воспроизведения.",
+                    "timeout": "Истекло время ожидания проверки плеера.",
+                    "unknown": "Не удалось получить результат от браузера.",
+                }.get(self.state.get("video_result"), "Воспроизведение в браузере не проверялось.")
+                lines.extend([message, ""])
             if group == "discord" and data["selected"]:
                 lines.extend(["Правило голосового UDP взято из Flowseal. Его проверка требует авторизованного звонка.", ""])
-            if data.get("required_missing"):
+            if data.get("required_missing") and not final_http3:
                 reason = ("CDN Discord исключён из списка целей для проверки GIF." if group == "discord" else
                           "Нет подходящих метаданных медиапотока или недоступна зависимость для HTTP/3.")
                 lines.extend([reason, ""])
@@ -2055,8 +2374,9 @@ def parse_args(argv):
                         help="изолированные кандидаты одновременно (1 — последовательный режим)")
     actions.add_argument("--continue", dest="reject", metavar="ГРУППА[:ТИП]")
     actions.add_argument("--save-name", metavar="ИМЯ")
+    parser.add_argument("--desktop-video", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--defer-save", action="store_true", help=argparse.SUPPRESS)
-    for name in ("status", "resume", "cancel", "rollback", "apply-preset", "skip-preset"):
+    for name in ("status", "resume", "cancel", "rollback", "apply-preset", "skip-preset", "improve-fallback"):
         actions.add_argument(f"--{name}", action="store_true")
     args = parser.parse_args(argv)
     names = args.targets.split(",") if args.targets is not None else ORDER
@@ -2080,6 +2400,10 @@ def status(file, reports):
     report = reports / data["id"] / "report.md"
     return {"status": data["status"], "strategy": data["output"],
             "strategy_title": data.get("output_title"), "save_pending": bool(data.get("save_pending")),
+            "fallback_scores": {t: [data.get("fallback_rules", {}).get(t, {}).get("coverage", 0), n]
+                                for t, n in data.get("fallback_totals", {}).items() if n},
+            "domains_score": data.get("domains_score"), "video_result": data.get("video_result"),
+            "can_improve": bool(data.get("save_pending") and fallback_remaining(data)),
             "offered_preset": data.get("offered_preset") if data["status"] == "preset_ready" else None,
             "report": str(report) if report.is_file() else None,
             "selected": [name for name in ORDER if any(
@@ -2126,7 +2450,7 @@ def main(argv):
             atomic_write(active, token + "\n")
             IsolatedWorkers(runtime, 0, (), atomic_write).close()
             builder = Builder(runtime, file, reports, workers=args.workers)
-            if file.exists() or args.resume or args.reject or args.rollback or args.save_name is not None or args.apply_preset or args.skip_preset:
+            if file.exists() or args.improve_fallback or args.resume or args.reject or args.rollback or args.save_name is not None or args.apply_preset or args.skip_preset:
                 builder.load()
                 builder.restore_interrupted()
             if args.rollback:
@@ -2152,11 +2476,16 @@ def main(argv):
                     payload = runtime.work / "payload"
                     payload.write_bytes(os.urandom(65536))
                     payload.chmod(0o644)
+                if args.improve_fallback:
+                    builder.improve_fallback()
+                    print("Лучший измеренный вариант готов к сохранению.")
+                    return 0
                 if args.skip_preset:
                     if builder.state["status"] != "preset_ready":
                         raise BuildError("Нет готовой стратегии, которую можно пропустить.")
                     builder.state.setdefault("dismissed_presets", []).append(builder.state.pop("offered_preset"))
                     builder.state.pop("offered_digest", None)
+                    builder.recheck_outdated_results(reconsider_selected=True)
                 elif args.reject:
                     builder.reject(args.reject, args.reject_quic)
                     builder.recheck_outdated_results()
@@ -2168,6 +2497,8 @@ def main(argv):
                     builder.new(args.groups)
                 runtime.qlogs = builder.report / "qlogs"
                 runtime.qlogs.mkdir(exist_ok=True)
+                if args.desktop_video and args.defer_save:
+                    builder.video_fd = sys.stdin.fileno()
                 builder.run(defer_save=args.defer_save)
             result = builder.state["status"]
             builder.say("result", status=result, strategy=builder.state["output"])

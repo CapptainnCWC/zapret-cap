@@ -60,7 +60,6 @@ service_apply()
 		engine_start "$name" || return 1
 		autostart_wanted && warn "systemd не найден: после перезагрузки выполните sudo zapret start."
 	fi
-	update_check_background
 	return 0
 }
 
@@ -125,7 +124,7 @@ show_status()
 {
 	local name foreign
 	name="$(state_get current)"
-	echo "Версия:     $(cap_version) (стратегии Flowseal $(flowseal_version))"
+	echo "Версия:     $(cap_version)"
 	echo "Установлен: $Z_HOME"
 	if engine_running; then
 		ok "Обход:      работает, стратегия \"$(state_get running_strategy "$name")\""

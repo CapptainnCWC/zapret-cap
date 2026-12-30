@@ -15,7 +15,9 @@ load_user_lists()
 DOMAIN_LIST="$LISTS_DIR/list-general.txt"
 DIRECT_LIST="$LISTS_DIR/list-exclude-user.txt"
 DIRECT_DEFAULTS="$LISTS_DIR/list-direct-default.txt"
+DIRECT_LEGACY="$LISTS_DIR/list-exclude.txt"
 DIRECT_SEEDED='# Direct defaults added'
+DIRECT_EXCLUDES_MOVED='# Direct exclusions migrated'
 
 direct_defaults_pending()
 {
@@ -25,17 +27,34 @@ direct_defaults_pending()
 seed_direct_list()
 {
 	local tmp
-	if ! direct_defaults_pending; then
+	if ! direct_defaults_pending && ! direct_excludes_pending && ! direct_legacy_pending; then
 		[ -s "$DIRECT_LIST" ] || echo domain.example.abc > "$DIRECT_LIST"
 		return $?
 	fi
 	tmp="$(mktemp "$DIRECT_LIST.XXXXXX")" || return 1
-	if { printf '%s\ndomain.example.abc\n' "$DIRECT_SEEDED" && direct_list; } > "$tmp" &&
+	if { printf '%s\n%s\ndomain.example.abc\n' "$DIRECT_SEEDED" "$DIRECT_EXCLUDES_MOVED" && direct_list; } > "$tmp" &&
 		chmod 644 "$tmp" && mv -f "$tmp" "$DIRECT_LIST"; then
+		if direct_legacy_pending; then
+			tmp="$(mktemp "$DIRECT_LEGACY.XXXXXX")" || return 1
+			if ! chmod 644 "$tmp" || ! mv -f "$tmp" "$DIRECT_LEGACY"; then
+				rm -f -- "$tmp"
+				return 1
+			fi
+		fi
 		return 0
 	fi
 	rm -f -- "$tmp"
 	return 1
+}
+
+direct_excludes_pending()
+{
+	[ -s "$DIRECT_DEFAULTS" ] && ! grep -qxF -- "$DIRECT_EXCLUDES_MOVED" "$DIRECT_LIST" 2>/dev/null
+}
+
+direct_legacy_pending()
+{
+	grep -qE '^[[:space:]]*[^#[:space:]]' "$DIRECT_LEGACY" 2>/dev/null
 }
 
 # Приводит ввод человека к домену: "https://WWW.Example.com:8443/путь?x=1" -> example.com
@@ -176,15 +195,22 @@ domain_changed()
 }
 
 direct_list()
-{
-	local -a sources=()
-	[ ! -f "$DIRECT_LIST" ] || sources+=("$DIRECT_LIST")
-	if direct_defaults_pending; then
-		sources+=("$DIRECT_DEFAULTS")
-	fi
-	[ "${#sources[@]}" -ne 0 ] || return 0
-	awk '!/^[[:space:]]*(#.*|domain\.example\.abc|)$/ && !seen[$0]++' "${sources[@]}"
-}
+(
+	set -o pipefail
+	{
+		if [ -f "$DIRECT_LIST" ]; then
+			awk '1' "$DIRECT_LIST" || return 1
+		fi
+		if direct_defaults_pending; then
+			awk '1' "$DIRECT_DEFAULTS" || return 1
+		elif direct_excludes_pending; then
+			awk -v marker="$DIRECT_EXCLUDES_MOVED" '$0 == marker { include = 1; next } include' "$DIRECT_DEFAULTS" || return 1
+		fi
+		if direct_legacy_pending; then
+			awk '1' "$DIRECT_LEGACY" || return 1
+		fi
+	} | awk '!/^[[:space:]]*(#.*|domain\.example\.abc|)$/ && !seen[tolower($0)]++'
+)
 
 direct_edit()
 {
@@ -231,11 +257,12 @@ ipset_set()
 			: > "$list"
 			;;
 		loaded)
-			if [ ! -f "$backup" ]; then
-				err "Нет резервной копии списка. Сначала обновите его: zapret ipset update"
-				return 1
+			if [ -f "$backup" ]; then
+				mv -f "$backup" "$list" || return 1
+			else
+				ipset_update
+				return $?
 			fi
-			mv -f "$backup" "$list"
 			;;
 	esac
 	chmod 644 "$list"
@@ -277,17 +304,13 @@ ipset_update()
 {
 	local tmp list="$LISTS_DIR/ipset-all.txt" before
 	before="$(ipset_status)"
-	tmp="$(mktemp "$list.XXXXXX")"
-	echo "Обновляю ipset-all..."
-	if curl -L -f -sS -m 60 -o "$tmp" "$GITHUB_FLOWSEAL_RAW/ipset-service.txt" && [ -s "$tmp" ]; then
-		chmod 644 "$tmp"
-		tr -d '\r' < "$tmp" > "$list"
-		rm -f "$tmp"
+	tmp="$(mktemp "$list.XXXXXX")" || return 1
+	if [ -s "$Z_HOME/data/ipset-default.txt" ] && install -m 644 "$Z_HOME/data/ipset-default.txt" "$tmp" && mv -f "$tmp" "$list"; then
 		ipset_notify "$before" || return 1
-		ok "Готово. IPSet: $(ipset_status), записей: $(grep -c . "$list")."
+		ok "IPSet из пакета применён. Записей: $(grep -c . "$list")."
 	else
 		rm -f "$tmp"
-		err "Не удалось скачать список. Текущий файл не изменён."
+		err "Не удалось применить список IPSet из пакета."
 		return 1
 	fi
 }

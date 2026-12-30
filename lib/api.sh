@@ -6,7 +6,6 @@ api_state()
 	local line
 	game_load
 	printf 'version=%s\n' "$(cap_version)"
-	printf 'flowseal=%s\n' "$(flowseal_version)"
 	printf 'home=%s\n' "$Z_HOME"
 	printf 'engine_built=%s\n' "$([ -x "$NFQWS" ] && echo 1 || echo 0)"
 	printf 'running=%s\n' "$(engine_running && echo 1 || echo 0)"
@@ -21,7 +20,6 @@ api_state()
 	printf 'ipset=%s\n' "$(ipset_status)"
 	printf 'ipset_backup=%s\n' "$([ -f "$LISTS_DIR/ipset-all.txt.backup" ] && echo 1 || echo 0)"
 	printf 'update_check=%s\n' "$([ -f "$(update_check_flag)" ] && echo 1 || echo 0)"
-	printf 'update_available=%s\n' "$(cat "$RUN_DIR/update-available" 2>/dev/null)"
 	printf 'firewall=%s\n' "$(fw_type)"
 	printf 'results_dir=%s\n' "$RESULTS_DIR"
 	while IFS= read -r line; do

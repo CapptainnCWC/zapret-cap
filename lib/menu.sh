@@ -7,14 +7,11 @@ menu_header()
 	game_load
 	[ -t 1 ] && clear
 	echo
-	printf '  %sZAPRET CAP %s%s (стратегии Flowseal %s)\n' "$C_BOLD" "$(cap_version)" "$C_OFF" "$(flowseal_version)"
+	printf '  %sZAPRET CAP %s%s\n' "$C_BOLD" "$(cap_version)" "$C_OFF"
 	if engine_running; then
 		printf '  %sОбход работает:%s %s\n' "$C_GREEN" "$C_OFF" "$(state_get running_strategy "$current")"
 	else
 		printf '  %sОбход выключен%s\n' "$C_RED" "$C_OFF"
-	fi
-	if [ -f "$RUN_DIR/update-available" ]; then
-		printf '  %sВышли новые стратегии Flowseal: %s%s\n' "$C_YELLOW" "$(cat "$RUN_DIR/update-available")" "$C_OFF"
 	fi
 	echo "  ----------------------------------------"
 }
@@ -49,7 +46,7 @@ menu_main()
     14. Автопроверка обновлений [$(update_check_status)]
 
   :: ОБНОВЛЕНИЯ
-    15. Обновить список IPSet
+    15. Применить список IPSet из пакета
     16. Обновить файл hosts
     17. Проверить обновления
 
@@ -90,7 +87,7 @@ EOF
 				;;
 			15) ipset_update; pause ;;
 			16) hosts_update; pause ;;
-			17) update_check_now; pause ;;
+			17) upgrade_check; pause ;;
 			18) diagnostics; pause ;;
 			0) return 0 ;;
 			*) ;;

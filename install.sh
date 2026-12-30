@@ -134,8 +134,8 @@ if [ "$SRC" != "$DST" ]; then
 	fi
 	mkdir -p "$DST"
 	( cd "$SRC" && tar cf - --exclude=./.git --exclude=./state --exclude='./utils/test results' --exclude=./utils/builder 		--exclude='./strategies/auto-*.conf' --exclude='./lists/auto-*.txt' . ) | tar xf - -C "$DST" || die "Не удалось скопировать файлы."
+	python3 -I "$DST/lib/restore_lists.py" "$DST/lists" "$KEEP/lists" || die "Не удалось восстановить списки."
 	if [ -d "$KEEP/lists" ]; then
-		cp -a "$KEEP/lists/." "$DST/lists/"
 		cp -a "$KEEP/state" "$DST/" 2>/dev/null
 		cp -a "$KEEP/utils/." "$DST/utils/"
 		cp -a "$KEEP/fake/." "$DST/fake/" 2>/dev/null

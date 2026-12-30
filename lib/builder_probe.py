@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 DEADLINE = 20
 CONNECT = 5
 MAX_GAP = 2
+DPI_TIMEOUT = 5
 DPI_BYTES = 65536
 MEDIA_BYTES = 8 * 1024 * 1024
 DISCORD_GIF_MIN_BYTES = 200 * 1024
@@ -38,6 +39,16 @@ def resolve(hosts):
         except socket.gaierror:
             addresses[host] = []
     return addresses
+
+
+def has_media_route(address):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.connect((address, 443))
+    except OSError:
+        return False
+    return True
 
 
 DOH = (("cloudflare", "cloudflare-dns.com", "1.1.1.1", "/dns-query"),
@@ -182,8 +193,12 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
     plain = kind in {"http", "http-case"}
     port = 80 if plain else 443
     metrics = "%{stderr}%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer} %{size_upload} %{speed_download} %{local_ip} %{local_port}"
+    deadline = DPI_TIMEOUT if kind == "dpi" else DEADLINE
+    connect_timeout = 3 if kind == "dpi" else CONNECT
+    if kind == "dpi":
+        metrics += " %{time_total}"
     argv = ["curl", "-q", "--noproxy", "*", "--http1.1", "--no-sessionid", "--no-keepalive",
-            "--silent", "--no-tcp-fastopen", "--connect-timeout", str(CONNECT), "--max-time", str(DEADLINE),
+            "--silent", "--no-tcp-fastopen", "--connect-timeout", str(connect_timeout), "--max-time", str(deadline),
             "--resolve", f"{host}:{port}:{fixed}", "--header", "Connection: close",
             "--header", "Cache-Control: no-cache, no-store", "--write-out", metrics]
     if kind == "http-case":
@@ -229,9 +244,9 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 started = time.monotonic()
-                while time.monotonic() - started <= DEADLINE + 1:
+                while time.monotonic() - started <= deadline + 1:
                     if not selector.select(0.2):
-                        if last is not None and time.monotonic() - last > MAX_GAP:
+                        if kind != "dpi" and last is not None and time.monotonic() - last > MAX_GAP:
                             gap = time.monotonic() - last
                             process.kill()
                             break
@@ -258,6 +273,11 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
     if gif and (rc == 63 or size > DISCORD_GIF_MAX_BYTES):
         result["error"] = "gif_too_large"
         return result
+    if kind == "dpi":
+        result["dpi_status"] = "failed"
+        if len(output) < 8:
+            return result
+        elapsed = float(output.pop())
     if len(output) >= 6:
         code, connect, handshake, ttfb, upload, speed = map(float, output[:6])
         if len(output) == 8:
@@ -265,7 +285,11 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
         result.update(code=int(code), connect=connect, handshake=handshake, ttfb=ttfb, speed=speed)
         status = 200 <= code < 400
         if kind == "dpi":
-            status = 200 <= code < 300 and upload >= DPI_BYTES and size >= DPI_BYTES
+            outcome = "ok" if rc == 0 and code > 0 else "failed"
+            if rc != 0 and upload > 0 and size == 0 and elapsed >= DPI_TIMEOUT:
+                outcome = "likely_blocked"
+            result.update(ok=outcome == "ok", dpi_status=outcome, uploaded=int(upload), elapsed=elapsed)
+            return result
         if kind in {"control", "reference"}:
             status = 200 <= code < 300 and size >= (65536 if kind == "reference" else 1)
         if attachment:
@@ -305,13 +329,16 @@ def media_metadata(request):
         try:
             info = h3.media_info(SimpleNamespace(
                 info_json=None, ytdlp_dir=request["ytdlp_dir"],
-                media_format="bv[protocol=https][filesize>=8388608]/140/251",
+                metadata_timeout=24 if request.get("first_only") else 60,
+                media_format="140[filesize>=8388608]/251[filesize>=8388608]/bv[protocol=https][filesize>=8388608]",
                 video_url="https://www.youtube.com/watch?v=" + video,
             ))
             url, _, _ = h3.media_range(info)
             if url.port in (None, 443) and (url.hostname == "googlevideo.com" or url.hostname.endswith(".googlevideo.com")):
                 media.append({"id": video, "url": info["url"], "filesize": info["filesize"],
                               "http_headers": info.get("http_headers", {})})
+                if request.get("first_only"):
+                    break
         except (h3.ProbeError, OSError, ValueError, subprocess.SubprocessError):
             continue
     return {"media": media, "quic": quic_available}
@@ -333,7 +360,7 @@ def quic_probe(address, media, qlog, *, benchmark=None, ca_file=None):
                                                 SimpleNamespace(ip=address, ca_file=ca_file, socket_metrics=True), report, logger),
                                      h3.DEADLINE))
     except (h3.ProbeError, TimeoutError, OSError) as error:
-        report.update(error=type(error).__name__)
+        report.update(error=str(error) if isinstance(error, h3.ProbeError) else type(error).__name__)
     finally:
         if qlog:
             with open(qlog, "xb") as stream:
@@ -342,8 +369,32 @@ def quic_probe(address, media, qlog, *, benchmark=None, ca_file=None):
     handshake = report.get("handshake_ms", 0) / 1000
     return {"ok": report["ok"], "bytes": report["bytes"], "handshake": handshake,
             "ttfb": handshake + report.get("first_body_ms", 0) / 1000, "gap": report["max_gap_ms"] / 1000,
-            "protocol": report.get("protocol"), "speed": report.get("bytes_per_second", 0),
+            "protocol": report.get("protocol"), "http_status": report.get("http_status"),
+            "speed": report.get("bytes_per_second", 0),
             "error": report.get("error"), "socket": report.get("socket", {})}
+
+
+def domain_reachable(host, address, family):
+    """Check only the response headers on this transport, including redirects/errors."""
+    address = str(ipaddress.ip_address(address))
+    if family == "quic":
+        h3 = h3_module()
+        report = {"ok": False, "headers_only": True, "bytes": 0, "max_gap_ms": 0}
+        try:
+            asyncio.run(asyncio.wait_for(h3.transfer(urlsplit(f"https://{host}/"), None, None, None,
+                        SimpleNamespace(ip=address, ca_file=None, socket_metrics=True), report, None), 5))
+        except (TimeoutError, OSError, h3.ProbeError):
+            pass
+        return {"ok": report["ok"], "socket": report.get("socket", {})}
+    scheme, port = ("http", 80) if family == "http" else ("https", 443)
+    fixed = f"[{address}]" if ":" in address else address
+    proc = subprocess.run(["curl", "-q", "--noproxy", "*", "--silent", "--head", "--max-time", "5",
+                           "--connect-timeout", "3", "--resolve", f"{host}:{port}:{fixed}", "-o", os.devnull,
+                           "-w", "%{http_code} %{local_ip} %{local_port}", f"{scheme}://{host}/"],
+                          capture_output=True, text=True, timeout=7)
+    fields = proc.stdout.split()
+    return {"ok": bool(proc.returncode == 0 and fields and "200" <= fields[0] <= "599"),
+            "socket": {"src": fields[1], "port": fields[2]} if len(fields) == 3 else {}}
 
 
 def quic_initial(host, address):
@@ -412,11 +463,16 @@ def main():
             result = media_metadata(request)
         elif request["action"] == "resolve":
             result = resolve(request["hosts"])
+        elif request["action"] == "resolve_media":
+            result = {host: [ip for ip in ips if has_media_route(ip)]
+                      for host, ips in resolve(request["hosts"]).items()}
         elif request["action"] == "doh":
             result = doh_resolve(request["hosts"])
         else:
             host, ip, path, kind = request["endpoint"]
-            if request["action"] == "quic_initial":
+            if request["action"] == "reachability":
+                result = domain_reachable(host, ip, kind)
+            elif request["action"] == "quic_initial":
                 result = quic_initial(host, ip)
             elif request["action"] == "tls":
                 result = alternate_tls(host, ip)

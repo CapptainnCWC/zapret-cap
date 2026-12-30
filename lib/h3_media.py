@@ -64,11 +64,14 @@ def media_info(args):
             if fetch.returncode:
                 raise ProbeError("Не удалось получить проверенную копию yt-dlp.")
             cmd = [sys.executable, "-I", str(cache / "yt-dlp")]
-        cmd += ["--ignore-config", "--no-cache-dir", "--no-playlist", "--no-plugin-dirs",
-                "-f", getattr(args, "media_format", "140/251/ba[protocol=https]"),
+        cmd += ["--ignore-config", "--no-cache-dir", "--no-playlist", "--no-plugin-dirs"]
+        timeout = getattr(args, "metadata_timeout", 60)
+        if timeout < 60:
+            cmd += ["--socket-timeout", "8", "--extractor-retries", "0"]
+        cmd += ["-f", getattr(args, "media_format", "140/251/ba[protocol=https]"),
                 "-J", getattr(args, "video_url", VIDEO)]
         result = subprocess.run(cmd, cwd=work, env={"HOME": work, "PATH": os.defpath},
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if result.returncode:
         raise ProbeError(metadata_error(result.stderr))
     return json.loads(result.stdout)
@@ -113,7 +116,7 @@ def protocol_class():
             target = url.path or "/"
             if url.query:
                 target += "?" + url.query
-            headers = [(b":method", b"GET"), (b":scheme", b"https"),
+            headers = [(b":method", b"HEAD" if report.get("headers_only") else b"GET"), (b":scheme", b"https"),
                        (b":authority", url.netloc.encode("ascii")), (b":path", target.encode("ascii")),
                        (b"cache-control", b"no-cache, no-store"), (b"accept-encoding", b"identity")]
             if self.expected is not None:
@@ -145,6 +148,9 @@ def protocol_class():
                         if status.startswith(b"1"):
                             continue
                         self.report["http_status"] = status.decode("ascii", "replace")
+                        if self.report.get("headers_only"):
+                            self.done.set_result(None if len(status) == 3 and b"200" <= status <= b"599" else "Некорректный HTTP-статус.")
+                            return
                         if (status != self.expected_status or headers.get(b"content-range") != self.expected or
                                 headers.get(b"content-encoding", b"identity") != b"identity"):
                             self.done.set_result("Сервер не подтвердил запрошенный диапазон.")

@@ -58,7 +58,7 @@ zapret cap $(cap_version) - обход блокировок на основе za
   zapret fakes                     заменить активные фейки Discord и игр
   zapret fakes list                показать активные фейки и файлы
   zapret fakes set discord|game ИМЯ
-  zapret update-check [on|off]     проверка обновлений стратегий Flowseal
+  zapret update-check [on|off]     проверка обновлений Zapret Cap
   zapret upgrade [--check]         обновить само приложение из релизов GitHub
   zapret hosts [--check|--yes]     сверить файл hosts
   zapret diag                      диагностика проблем
@@ -105,7 +105,7 @@ case "$command" in
 	direct) [ "${1:-}" = list ] && { direct_list; exit 0; } ;;
 	state) api_state; exit 0 ;;
 	fakes) [ "${1:-}" = list ] && { api_fakes; exit 0; } ;;
-	update-check) [ $# -eq 0 ] && { update_check_now; exit 0; } ;;
+	update-check) [ $# -eq 0 ] && { upgrade_check; exit $?; } ;;
 	hosts) [ "${1:-}" = --check ] && { hosts_check; exit $?; } ;;
 	upgrade) [ "${1:-}" = --check ] && { upgrade_check; exit $?; } ;;
 esac

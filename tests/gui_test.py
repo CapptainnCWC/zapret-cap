@@ -98,6 +98,7 @@ def scenario():
 
     print("Первый запуск", flush=True)
     check("обход выключен", not window.state.running)
+    check("Discord UDP скрыт, пока стратегия не выбрана", not window.home.discord_voice.get_visible())
     expected = len(glob.glob(os.path.join(HOME_DIR, "strategies", "*.conf")))
     check(f"в списке все стратегии: {expected}", expected > 0 and len(window.strategies.rows) == expected)
     yield from shot(window, "01-home-off-dark")
@@ -111,6 +112,7 @@ def scenario():
     yield idle(window)
     yield Until(lambda: window.state.running, 8)
     check("general включается", state(window).running and state(window).get("running_strategy") == "general")
+    check("Discord UDP скрыт для General от Flowseal", not window.home.discord_voice.get_visible())
     check("кнопка показывает, что обход работает", window.home.hero.has_css_class("hero-on"))
     yield 0.4
     yield from shot(window, "03-home-on-dark")
@@ -138,7 +140,7 @@ def scenario():
         window.home.auto_row.emit("activated")
         check("ярлык открывает стратегии", window.stack.get_visible_child_name() == "strategies")
         check("ярлык запускает тот же подбор с выбранным числом кандидатов",
-              job.call_args.args[0] == ["build", "--defer-save", "--workers", "4"])
+              job.call_args.args[0] == ["build", "--defer-save", "--desktop-video", "--workers", "4"])
         job.call_args.kwargs["on_done"](130, [])
         page.builder.worker_count.set_selected(1)
         page.kind.set_selected(1)
@@ -156,7 +158,7 @@ def scenario():
     with patch.object(window, "run_job") as build_job, patch.object(window.backend, "spawn") as spawn:
         panel = page.builder
         panel.start.emit("clicked")
-        check("кнопка сборщика запускает zapret build", build_job.call_args.args[0] == ["build", "--defer-save"])
+        check("кнопка сборщика запускает zapret build", build_job.call_args.args[0] == ["build", "--defer-save", "--desktop-video"])
         event = build_job.call_args.kwargs["on_line"]
         event('@target {"label": "YouTube"}')
         event('@stage {"name": "quic"}')
@@ -323,8 +325,16 @@ def scenario():
     yield idle(window)
     check("режим IPSet none", state(window).get("ipset") == "none")
 
-    other = next(name for name in settings.fake_files if name.startswith("stun"))
-    settings.fake_discord.set_selected(settings.fake_files.index(other))
+    window.strategies.apply("general (BYEDPI SPLIT)")
+    yield 0.2
+    yield idle(window)
+    yield Until(lambda: window.home.discord_voice.get_visible(), 8)
+    check("Discord UDP доступен на главной для профиля с активным фейком",
+          window.home.discord_voice.get_visible() and not hasattr(settings, "fake_discord"))
+    discord = window.home.fake_discord
+    other = next(name for name in discord.files
+                 if name.startswith("stun") and discord.files.index(name) != discord.active_index)
+    discord.set_selected(discord.files.index(other))
     yield 0.2
     yield idle(window)
     yield 0.6
@@ -353,7 +363,6 @@ def scenario():
     window.show_page("home")
     window.home.update_button.emit("clicked")
     yield 0.2
-    # две проверки подряд: стратегии Flowseal, затем само приложение
     yield Until(lambda: window.job is None and window.last_toast, 120, "проверка обновлений закончилась")
     told = bool(window.last_toast) or dialog_open(window)
     check("кнопка обновления честно сообщает, что не вышло", told)
@@ -375,9 +384,9 @@ def scenario():
     settings.on_hosts()
     yield 0.2
     yield idle(window, 40)
-    check("без сети про hosts честно сказано", dialog_open(window))
+    check("перед записью hosts запрошено подтверждение", dialog_open(window))
     if dialog_open(window):
-        answer(window, "ok")
+        answer(window, "cancel")
     yield 0.5
     yield from shot(window, "08-settings-light")
 

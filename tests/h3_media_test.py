@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 import tempfile
 import unittest
 
@@ -46,6 +49,10 @@ class Server(QuicConnectionProtocol):
             if not isinstance(item, HeadersReceived):
                 continue
             headers = dict(item.headers)
+            if headers[b":method"] == b"HEAD":
+                self.http.send_headers(item.stream_id, [(b":status", b"403")], end_stream=True)
+                self.transmit()
+                continue
             start, end = map(int, re.fullmatch(rb"bytes=(\d+)-(\d+)", headers[b"range"]).groups())
             stream = item.stream_id
             mode = headers[b":path"].split(b"?", 1)[0]
@@ -107,6 +114,18 @@ class MediaTest(unittest.IsolatedAsyncioTestCase):
         result = json.loads(stdout)
         self.assertEqual(result["ok"], proc.returncode == 0)
         return result
+
+    async def test_reachability_checks_headers_without_downloading_video(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        try:
+            from h3_media import transfer
+        finally:
+            sys.path.pop(0)
+        report = {"ok": False, "headers_only": True, "bytes": 0, "max_gap_ms": 0}
+        await asyncio.wait_for(transfer(urlsplit(f"https://media.test:{self.port}/"), None, None, None,
+                                        SimpleNamespace(ip="127.0.0.1", ca_file=self.cert), report, None), 5)
+        self.assertTrue(report["ok"])
+        self.assertEqual((report["http_status"], report["bytes"]), ("403", 0))
 
     async def test_fresh_authenticated_streams(self):
         ids = []

@@ -10,8 +10,6 @@ RESULTS_DIR="$UTILS_DIR/test results"
 
 NFQWS="$Z_HOME/core/nfq2/nfqws2"
 
-GITHUB_FLOWSEAL_RAW="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service"
-GITHUB_FLOWSEAL_RELEASES="https://github.com/Flowseal/zapret-discord-youtube/releases/latest"
 
 if [ -t 1 ]; then
 	C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_CYAN=$'\e[36m' C_GRAY=$'\e[90m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
@@ -27,10 +25,6 @@ info() { printf '%s%s%s\n' "$C_CYAN" "$*" "$C_OFF"; }
 cap_version()
 {
 	sed -n 's/^ZAPRET_CAP=//p' "$Z_HOME/VERSION"
-}
-flowseal_version()
-{
-	sed -n 's/^FLOWSEAL=//p' "$Z_HOME/VERSION"
 }
 
 need_root()

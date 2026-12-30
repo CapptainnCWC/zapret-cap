@@ -196,20 +196,6 @@ diagnostics()
 
 # --- файл hosts
 
-# скачивает эталон во временный файл и печатает его путь
-hosts_fetch()
-{
-	local tmp
-	tmp="$(mktemp)"
-	if ! curl -L -s -f -m 20 -o "$tmp" "$GITHUB_FLOWSEAL_RAW/hosts?t=$RANDOM$RANDOM"; then
-		err "Не удалось скачать файл hosts из репозитория Flowseal."
-		rm -f "$tmp"
-		return 1
-	fi
-	sed -i 's/\r$//' "$tmp"
-	printf '%s' "$tmp"
-}
-
 # Как в оригинале: первая и последняя строки эталона должны быть в hosts
 hosts_is_current()
 {
@@ -222,43 +208,39 @@ hosts_is_current()
 # для интерфейса: код 0 - актуален, 3 - нужно обновить, 1 - не удалось проверить
 hosts_check()
 {
-	local tmp rc=0
-	tmp="$(hosts_fetch)" || return 1
-	if hosts_is_current "$tmp"; then
+	local reference="$Z_HOME/data/hosts.txt" rc=0
+	[ -s "$reference" ] || { err "В пакете отсутствует список hosts."; return 1; }
+	if hosts_is_current "$reference"; then
 		ok "Файл hosts актуален."
 	else
-		warn "Файл hosts нужно обновить. Строк к добавлению: $(grep -c . "$tmp")"
+		warn "Файл hosts нужно обновить. Строк к добавлению: $(grep -c . "$reference")"
 		rc=3
 	fi
-	rm -f "$tmp"
 	return $rc
 }
 
 hosts_update()
 {
-	local tmp
+	local reference="$Z_HOME/data/hosts.txt"
 	[ "${1:-}" = --yes ] && ASSUME_YES=1
 	echo "Проверяю файл hosts..."
-	tmp="$(hosts_fetch)" || return 1
-	if hosts_is_current "$tmp"; then
+	[ -s "$reference" ] || { err "В пакете отсутствует список hosts."; return 1; }
+	if hosts_is_current "$reference"; then
 		ok "Файл hosts актуален."
-		rm -f "$tmp"
 		return 0
 	fi
-	warn "Файл hosts нужно обновить. Строк к добавлению: $(grep -c . "$tmp")"
+	warn "Файл hosts нужно обновить. Строк к добавлению: $(grep -c . "$reference")"
 	if ! confirm "Записать их в $HOSTS_FILE? Копия сохранится в $HOSTS_FILE.zapret-cap.bak" n; then
-		echo "Файл для ручного копирования: $GITHUB_FLOWSEAL_RAW/hosts"
-		rm -f "$tmp"
+		echo "Файл для ручного копирования: $reference"
 		return 0
 	fi
 	cp -p "$HOSTS_FILE" "$HOSTS_FILE.zapret-cap.bak"
 	hosts_strip_block
 	{
 		echo "$HOSTS_BEGIN"
-		cat "$tmp"
+		cat "$reference"
 		echo "$HOSTS_END"
 	} >> "$HOSTS_FILE"
-	rm -f "$tmp"
 	ok "Файл hosts обновлён."
 }
 
@@ -279,51 +261,12 @@ update_check_status()
 	[ -f "$(update_check_flag)" ] && printf 'включена' || printf 'выключена'
 }
 
-update_latest_version()
-{
-	curl -fsS -m 5 -H 'Cache-Control: no-cache' "$GITHUB_FLOWSEAL_RAW/version.txt" 2>/dev/null | tr -d '\r\n '
-}
-
-update_check_now()
-{
-	local latest local_version
-	local_version="$(flowseal_version)"
-	latest="$(update_latest_version)"
-	if [ -z "$latest" ]; then
-		warn "Не удалось узнать последнюю версию. На работу обхода это не влияет."
-		return 0
-	fi
-	if [ "$latest" = "$local_version" ]; then
-		ok "Стратегии актуальны: Flowseal $local_version."
-	else
-		warn "Вышла новая версия стратегий Flowseal: $latest (здесь: $local_version)."
-		echo "Страница релиза: $GITHUB_FLOWSEAL_RELEASES"
-		echo "Новые .bat переводятся в стратегии так: python3 tools/bat2conf.py"
-	fi
-}
-
-# не задерживает запуск обхода: результат покажет меню при следующем открытии
-update_check_background()
-{
-	[ -f "$(update_check_flag)" ] || return 0
-	(
-		latest="$(update_latest_version)"
-		if [ -n "$latest" ] && [ "$latest" != "$(flowseal_version)" ]; then
-			printf '%s\n' "$latest" > "$RUN_DIR/update-available"
-		else
-			rm -f "$RUN_DIR/update-available"
-		fi
-	) >/dev/null 2>&1 &
-	disown 2>/dev/null
-	return 0
-}
-
 update_check_cli()
 {
 	case "$1" in
 		on) echo ENABLED > "$(update_check_flag)"; echo "Автопроверка обновлений: $(update_check_status)" ;;
 		off) rm -f "$(update_check_flag)"; echo "Автопроверка обновлений: $(update_check_status)" ;;
-		"") update_check_now ;;
+		"") upgrade_check ;;
 		*) err "Использование: zapret update-check [on|off]"; return 1 ;;
 	esac
 }

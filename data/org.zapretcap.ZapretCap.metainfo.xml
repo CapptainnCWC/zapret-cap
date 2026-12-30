@@ -10,7 +10,7 @@
     <p>Приложение само находит рабочую стратегию, позволяет добавлять свои сайты и настраивать фильтр игр, IPSet и фейки.</p>
   </description>
   <launchable type="desktop-id">org.zapretcap.ZapretCap.desktop</launchable>
-  <url type="homepage">https://github.com/Flowseal/zapret-discord-youtube</url>
+  <url type="homepage">https://github.com/CapptainnCWC/zapret-cap</url>
   <developer id="org.zapretcap">
     <name>Zapret Cap</name>
   </developer>

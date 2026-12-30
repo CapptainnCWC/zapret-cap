@@ -125,7 +125,7 @@ def validate_bundle(bundle):
         for word in line.split():
             if word in FIXED:
                 continue
-            if word.startswith("--hostlist-domains=^") and DOMAIN.fullmatch(word.split("=", 1)[1]):
+            if (word == "--hostlist-domains=googlevideo.com" or word.startswith("--hostlist-domains=^")) and DOMAIN.fullmatch(word.split("=", 1)[1]):
                 continue
             if word.startswith("--hostlist-exclude-domains=") and all(
                     DOMAIN.fullmatch(domain) for domain in word.split("=", 1)[1].split(",")):

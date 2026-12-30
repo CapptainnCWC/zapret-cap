@@ -32,6 +32,9 @@ PLAYBACK_SCRIPT = """
 (() => {
   const video = document.querySelector('#movie_player video') || document.querySelector('video');
   const player = document.getElementById('movie_player');
+  const playerError = player?.getVideoData?.()?.errorCode;
+  if (typeof playerError === 'string' && /^[a-zA-Z0-9._-]{1,80}$/.test(playerError))
+    return {playerError, time: video?.currentTime ?? null};
   if (!video || player?.classList.contains('ad-showing')) return null;
   if (!video.__zapret) {
     const data = video.__zapret = {events: [], waiting: null, maxWait: 0, started: false};
@@ -141,7 +144,8 @@ def browser_download(cache):
 
 
 def find_browser(cache):
-    for name in ("chromium", "chromium-browser"):
+    for name in ("chromium", "chromium-browser", "google-chrome-stable", "google-chrome",
+                 "/opt/google/chrome/chrome"):
         binary = shutil.which(name)
         if binary and not is_snap(binary):
             return binary
@@ -164,8 +168,11 @@ def verify_browser(binary):
                               "--disable-component-update", "--disable-sync", "--disable-domain-reliability",
                               "--no-first-run", f"--user-data-dir={root}", "--dump-dom", "about:blank"],
                              env=dict(os.environ, HOME=root, XDG_CONFIG_HOME=root, XDG_CACHE_HOME=root),
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
         if run.returncode:
+            if b"No usable sandbox" in run.stderr:
+                raise BrowserError("Chromium не смог создать песочницу. Проверьте разрешение userns "
+                                   "в профиле AppArmor для установленного браузера.")
             raise BrowserError("Chromium не запустился от непривилегированного пользователя с песочницей.")
 
 
@@ -213,12 +220,20 @@ class Network:
     def __init__(self):
         self.media = {}
         self.errors = 0
+        self.pending = set()
+        self.early_errors = {}
 
     def observe(self, message):
         params = message.get("params", {})
         request = params.get("requestId")
         method = message.get("method")
-        if method == "Network.responseReceived":
+        if method == "Network.requestWillBeSent":
+            self.pending.discard(request)
+            host = urlsplit(params.get("request", {}).get("url", "")).hostname or ""
+            if host.endswith(".googlevideo.com"):
+                self.pending.add(request)
+        elif method == "Network.responseReceived":
+            self.pending.discard(request)
             response = params.get("response", {})
             host = urlsplit(response.get("url", "")).hostname or ""
             if (params.get("type") == "Media" or host.endswith(".googlevideo.com")) and response.get("status") in (200, 206):
@@ -227,7 +242,15 @@ class Network:
             self.media[request]["bytes"] += max(0, params.get("encodedDataLength", 0))
         elif method == "Network.loadingFinished" and request in self.media:
             self.media[request]["bytes"] = max(self.media[request]["bytes"], params.get("encodedDataLength", 0))
-        elif method == "Network.loadingFailed" and (request in self.media or params.get("type") == "Media"):
+        elif method == "Network.loadingFailed":
+            if request in self.pending and not params.get("canceled"):
+                code = params.get("errorText", "")
+                if not re.fullmatch(r"net::ERR_[A-Z0-9_]+", code):
+                    code = "unknown"
+                self.early_errors[code] = self.early_errors.get(code, 0) + 1
+            self.pending.discard(request)
+            if request not in self.media and params.get("type") != "Media":
+                return
             if not params.get("canceled"):
                 self.errors += 1
 
@@ -252,7 +275,6 @@ def launch(read_fd, write_fd, argv):
 
 
 def playback(cdp, url):
-    version = cdp.call("Browser.getVersion")
     target = cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
     session = cdp.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
 
@@ -262,7 +284,6 @@ def playback(cdp, url):
     page("Page.enable")
     page("Network.enable")
     page("Network.setCacheDisabled", {"cacheDisabled": True})
-    page("Network.setUserAgentOverride", {"userAgent": version["userAgent"].replace("HeadlessChrome/", "Chrome/")})
     started = time.monotonic()
     if page("Page.navigate", {"url": url}).get("errorText"):
         raise BrowserError("Chromium не открыл страницу плеера.")
@@ -276,8 +297,21 @@ def playback(cdp, url):
         if sample:
             sample["elapsed"] = round(elapsed, 3)
             samples.append(sample)
+            if sample.get("playerError"):
+                reason = f'YouTube остановил воспроизведение ({sample["playerError"]}).'
+                if sample["playerError"] == "ump.spsrejectfailure":
+                    reason += " Ошибка веб-плеера сама по себе не подтверждает сбой сети."
+                    if previous and first is not None:
+                        position = previous["time"]
+                        played = max(0, position - first)
+                        reason += f" До сброса воспроизведено {played:.1f} с."
+                        for start, end in previous.get("buffered", []):
+                            if start <= position <= end:
+                                reason += f" В буфере оставалось {end - position:.1f} с."
+                                break
+                return False, samples, reason
             if sample["error"]:
-                raise BrowserError(f'Плеер вернул ошибку {sample["error"]}.')
+                return False, samples, f'Плеер вернул ошибку {sample["error"]}.'
             if entered is None and previous is not None and sample["time"] > previous["time"] and not sample["paused"]:
                 entered, first, last_advance = elapsed, sample["time"], elapsed
             if entered is not None:
@@ -325,7 +359,16 @@ def browser_probe(binary, mode, url, netlog, ca_spki=None):
                 playing, samples, reason = playback(pipe, url)
                 protocols = network.protocols()
                 expected = {"http/1.1", "h2"} if mode == "tcp" else {"h3"} if mode == "quic" else {"http/1.1", "h2", "h3"}
-                outcome.update(ok=playing and bool(protocols) and protocols <= expected and not network.errors,
+                if not reason:
+                    if not playing:
+                        reason = "Позиция видео расходится со временем воспроизведения."
+                    elif not protocols:
+                        reason = "Нет данных о протоколе передачи видео."
+                    elif not protocols <= expected:
+                        reason = "Неожиданный протокол видео: " + ", ".join(sorted(protocols))
+                    elif network.errors:
+                        reason = f"Ошибок загрузки видео: {network.errors}."
+                outcome.update(early_errors=network.early_errors, ok=playing and bool(protocols) and protocols <= expected and not network.errors,
                                samples=samples, error=reason, protocols=sorted(protocols), media=list(network.media.values()),
                                failed_requests=network.errors)
             except (BrowserError, OSError, ValueError, KeyError) as error:

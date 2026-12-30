@@ -39,6 +39,17 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(requests[0]["sessionId"], "tab")
         self.assertEqual(events[0]["method"], "Network.responseReceived")
 
+    def test_early_fetch_errors_are_separate_from_playback_failure(self):
+        network = browser.Network()
+        for key in ("dns", "cancel"):
+            network.observe({"method": "Network.requestWillBeSent", "params": {"requestId": key,
+                             "request": {"url": "https://cdn.googlevideo.com/v?secret"}}})
+            network.observe({"method": "Network.loadingFailed", "params": {"requestId": key,
+                             "type": "Fetch", "canceled": key == "cancel", "errorText": "net::ERR_NAME_NOT_RESOLVED"}})
+        self.assertEqual(network.early_errors, {"net::ERR_NAME_NOT_RESOLVED": 1})
+        self.assertEqual(network.errors, 0)
+        self.assertFalse(network.pending)
+
     def test_transport_counts_ongoing_media_and_fallback(self):
         network = browser.Network()
         for key, protocol in (("wanted", "h3"), ("fallback", "h2")):
@@ -59,14 +70,11 @@ class BrowserTest(unittest.TestCase):
                     now += duration
 
                 def call(method, params=None, session=None):
-                    if method == "Browser.getVersion":
-                        return {"userAgent": "Mozilla HeadlessChrome/999"}
                     if method == "Target.createTarget":
                         return {"targetId": "t"}
                     if method == "Target.attachToTarget":
                         return {"sessionId": "s"}
-                    if method == "Network.setUserAgentOverride":
-                        self.assertNotIn("HeadlessChrome", params["userAgent"])
+                    self.assertNotEqual(method, "Network.setUserAgentOverride")
                     if method == "Runtime.evaluate":
                         return {"result": {"value": {"time": 30 + now, "paused": False, "error": None,
                                                      "maxWait": wait_ms if now > 1 else 0}}}
@@ -79,6 +87,31 @@ class BrowserTest(unittest.TestCase):
                     ok, samples, _ = browser.playback(mock.Mock(call=call), "https://example.org")
                     self.assertEqual(ok, wait_ms == 0)
                     self.assertGreater(len(samples), 2)
+
+    def test_player_error_retains_sample_after_the_position_resets(self):
+        sample = {"time": 0, "playerError": "ump.spsrejectfailure"}
+        responses = {"Target.createTarget": {"targetId": "t"},
+                     "Target.attachToTarget": {"sessionId": "s"},
+                     "Runtime.evaluate": {"result": {"value": sample}}}
+        pipe = mock.Mock()
+        pipe.call.side_effect = lambda method, *args, **kwargs: responses.get(method, {})
+        ok, samples, reason = browser.playback(pipe, "https://example.org")
+        self.assertFalse(ok)
+        self.assertIn("ump.spsrejectfailure", reason)
+        self.assertEqual(samples[-1]["time"], 0)
+
+    def test_rejection_reports_buffer_before_reset_and_excludes_start_offset(self):
+        samples = iter([dict(time=t, paused=False, error=None, maxWait=0, buffered=[[60, 85]])
+                        for t in (60, 61, 62)] + [dict(playerError="ump.spsrejectfailure", time=0)])
+        def call(method, *args, **kwargs):
+            if method == "Runtime.evaluate":
+                return {"result": {"value": next(samples)}}
+            return {"targetId": "t", "sessionId": "s"}
+        with mock.patch.object(browser.time, "sleep"):
+            ok, _, reason = browser.playback(mock.Mock(call=call), "https://example.org")
+        self.assertFalse(ok)
+        self.assertIn("воспроизведено 1.0", reason)
+        self.assertIn("оставалось 23.0", reason)
 
     def test_netlog_is_compressed_and_drops_url_parameters(self):
         with tempfile.TemporaryDirectory() as directory:

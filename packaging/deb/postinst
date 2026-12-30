@@ -5,8 +5,8 @@ DST=/opt/zapret-cap
 KEEP=/var/lib/zapret-cap/keep
 case "$1" in
 	configure)
+		python3 -I "$DST/lib/restore_lists.py" "$DST/lists" "$KEEP/lists"
 		if [ -d "$KEEP" ]; then
-			[ -d "$KEEP/lists" ] && cp -a "$KEEP/lists/." "$DST/lists/"
 			[ -d "$KEEP/utils" ] && cp -a "$KEEP/utils/." "$DST/utils/"
 			[ -d "$KEEP/state" ] && cp -a "$KEEP/state" "$DST/"
 			cp -a "$KEEP/fake/." "$DST/fake/" 2>/dev/null || true

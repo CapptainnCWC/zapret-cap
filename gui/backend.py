@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 import threading
 
@@ -299,13 +300,15 @@ class Job:
         self.lines = []
         self.line_limit = line_limit
         self.input_data = input_data
+        self.video_pipe = "--desktop-video" in argv and input_data is None
+        self.reply = None
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         try:
             process = subprocess.Popen(
                 self.argv,
-                stdin=subprocess.PIPE if self.input_data is not None else subprocess.DEVNULL,
+                stdin=subprocess.PIPE if self.input_data is not None or self.video_pipe else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -319,6 +322,7 @@ class Job:
             output, _ = process.communicate(self.input_data)
             self.dispatch(self.on_exit, process.returncode, output.splitlines())
             return
+        self.reply = process.stdin
         for line in process.stdout:
             line = line.rstrip("\n")
             self.lines.append(line)
@@ -326,6 +330,8 @@ class Job:
                 del self.lines[:-self.line_limit]
             if self.on_line:
                 self.dispatch(self.on_line, line)
+        if self.reply:
+            self.reply.close()
         self.dispatch(self.on_exit, process.wait(), self.lines)
 
 
@@ -353,11 +359,51 @@ class Backend:
         state = State(self._read("state"))
         state.values["telegram_running"] = "1" if self._read("telegram", "status").strip() == "on" else "0"
         state.values["telegram_autostart"] = "1" if self._read("telegram", "autostart", "status").strip() == "on" else "0"
+        strategy = state.get("running_strategy") if state.running else state.get("current")
+        state.values["discord_fake_used"] = str(int(self.uses_discord_fake(strategy, state.get("ipset"))))
         if any(state.get(field).startswith("auto-") for field in ("current", "running_strategy")):
             titles = self.profile_titles()
             for field in ("current", "running_strategy"):
                 state.values[f"{field}_title"] = titles.get(state.get(field), state.get(field))
         return state
+
+    def uses_discord_fake(self, strategy, ipset):
+        if not strategy or strategy.startswith("@") or os.path.basename(strategy) != strategy:
+            return False
+        path = os.path.join(self.home, "strategies", strategy + ".conf")
+        active = os.path.realpath(os.path.join(self.home, "fake", "ACTIVE_DISCORD_UDP.bin"))
+        aliases, udp_references, references = set(), set(), set()
+        udp = False
+        try:
+            with open(path, encoding="utf-8", errors="replace") as profile:
+                for line in profile:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if line.startswith("IPSET_ANY_RULE="):
+                        if ipset != "any":
+                            continue
+                        line = "--new " + line.removeprefix("IPSET_ANY_RULE=")
+                    for word in line.split():
+                        if word == "--new":
+                            if udp:
+                                udp_references.update(references)
+                            udp, references = False, set()
+                        elif word.startswith("--filter-udp="):
+                            udp = True
+                        elif word.startswith("--lua-desync="):
+                            references.update(re.findall(r":(?:blob|seqovl_pattern|pattern)=([^:]+)", word))
+                        elif word.startswith("--blob="):
+                            name, _, source = word.removeprefix("--blob=").partition(":@")
+                            source = source.replace("%FAKE%", os.path.join(self.home, "fake"))
+                            source = source.replace("%PROFILE%", os.path.dirname(path))
+                            if source and os.path.realpath(source) == active:
+                                aliases.add(name)
+        except OSError:
+            return False
+        if udp:
+            udp_references.update(references)
+        return bool(aliases & udp_references)
 
     def telegram_link(self):
         link = self._read("telegram", "link").strip()

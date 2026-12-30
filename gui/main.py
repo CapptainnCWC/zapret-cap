@@ -17,10 +17,10 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import backend as be  # noqa: E402
+import video_check  # noqa: E402
 
 APP_ID = "org.zapretcap.ZapretCap"
 HERE = os.path.dirname(os.path.realpath(__file__))
-RELEASES_URL = "https://github.com/Flowseal/zapret-discord-youtube/releases/latest"
 # в окне «О приложении» в этом порядке
 LINKS = [
     ("Zapret Cap на GitHub", "https://github.com/CapptainnCWC/zapret-cap"),
@@ -104,6 +104,40 @@ def pill_button(label, css="suggested-action"):
     return button
 
 
+class FakeRow(Adw.ComboRow):
+    def __init__(self, win, title, kind):
+        super().__init__(title=title)
+        self.win, self.kind = win, kind
+        self.files = []
+        self.active_index = Gtk.INVALID_LIST_POSITION
+        self.updating = False
+        self.connect("notify::selected", self.on_selected)
+        win.action_widgets.append(self)
+
+    def set_fakes(self, active, files):
+        self.updating = True
+        self.files = files
+        name = active.get(self.kind)
+        self.active_index = files.index(name) if name in files else Gtk.INVALID_LIST_POSITION
+        self.set_model(Gtk.StringList.new(files))
+        self.set_selected(self.active_index)
+        self.updating = False
+
+    def on_selected(self, *_):
+        index = self.get_selected()
+        if self.updating or index >= len(self.files) or index == self.active_index:
+            return
+        self.updating = True
+        self.set_selected(self.active_index)
+        self.updating = False
+
+        def done(rc, lines):
+            self.win.finish_default(rc, lines)
+            self.win.reload_fakes()
+
+        self.win.run_job(["fakes", "set", self.kind, self.files[index]], "Меняю фейк…", on_done=done)
+
+
 class HomePage:
     def __init__(self, win):
         self.win = win
@@ -170,6 +204,12 @@ class HomePage:
         telegram.add(autostart_row)
         box.append(telegram)
 
+        self.discord_voice = Adw.PreferencesGroup()
+        self.fake_discord = FakeRow(win, "Discord UDP", "discord")
+        self.discord_voice.add(self.fake_discord)
+        self.discord_voice.set_visible(False)
+        box.append(self.discord_voice)
+
         actions = Adw.PreferencesGroup()
         self.auto_row = link_row(
             "Автоматический подбор", "", "view-refresh-symbolic", self.open_builder
@@ -208,10 +248,10 @@ class HomePage:
         self.telegram_row.set_subtitle("Включён" if telegram_running else "Выключен")
         if self.win.job is None:
             self.telegram_autostart.set_active(state.flag("telegram_autostart"))
-        version, flowseal = state.get("version"), state.get("flowseal")
+        self.discord_voice.set_visible(state.flag("discord_fake_used"))
+        version = state.get("version")
         if version:
             self.version_row.set_title(GLib.markup_escape_text(f"Zapret Cap {version}"))
-            self.version_row.set_subtitle(GLib.markup_escape_text(f"Стратегии Flowseal {flowseal}"))
         running = state.running
         self.hero.remove_css_class("hero-on" if not running else "hero-off")
         self.hero.add_css_class("hero-on" if running else "hero-off")
@@ -272,17 +312,7 @@ class HomePage:
             self.win.run_job(["use", "general"], "Включаю стратегию general…", on_done=self.win.after_switch)
 
     def on_check_updates(self):
-        """Одно нажатие: проверить стратегии Flowseal и само приложение, а новую версию приложения сразу поставить.
-        Пароль спросит сама система, а новые стратегии Flowseal ставятся только вместе с новой версией приложения."""
-
-        def flowseal_done(rc, lines):
-            flowseal = next(iter(be.visible_lines(lines)), "")
-            self.win.run_job(
-                ["upgrade", "--check"], "Проверяю, вышла ли новая версия приложения…", root=False,
-                on_done=lambda rc2, lines2: app_done(rc2, lines2, flowseal),
-            )
-
-        def app_done(rc, lines, flowseal):
+        def app_done(rc, lines):
             info = be.UpgradeInfo(rc, "\n".join(lines))
             if info.ok and info.newer:
                 self.win.start_upgrade(info)
@@ -291,9 +321,9 @@ class HomePage:
                 text = f"Установлена последняя версия {info.current or self.win.state.get('version')}."
             else:
                 text = f"Не удалось проверить обновление приложения: {info.reason}."
-            self.win.toast(f"{text} {flowseal}".strip())
+            self.win.toast(text)
 
-        self.win.run_job(["update-check"], "Проверяю обновления…", root=False, on_done=flowseal_done)
+        self.win.run_job(["upgrade", "--check"], "Проверяю обновления Zapret Cap…", root=False, on_done=app_done)
 
     def on_h3_done(self, rc, lines):
         fallback = "Не удалось выполнить проверку" if rc else "Проверка завершена"
@@ -363,6 +393,7 @@ class BuilderPanel:
     def __init__(self, win, parent):
         self.win = win
         self.running = False
+        self.video_stop = None
         self.status = {}
         self.widget = Adw.PreferencesGroup(title="Своя стратегия под вашу сеть")
         row = self.row = action_row("Автоматический подбор", self.RESULTS["empty"], "network-wired-symbolic")
@@ -379,6 +410,12 @@ class BuilderPanel:
         self.name_entry.connect("activate", lambda _: self.save_name())
         self.widget.add(self.name_row)
         self.name_row.set_visible(False)
+        self.fallback_row = action_row("Запасное правило IPSet «Все»")
+        self.more_fallback = self.button(self.fallback_row, "Улучшить покрытие",
+                                         lambda: self.run("--improve-fallback"))
+        self.widget.add(self.fallback_row)
+        self.improving = False
+        self.save_on_stop = False
         self.preset_row = action_row("Готовая стратегия")
         self.button(self.preset_row, "Включить", self.apply_preset).add_css_class("suggested-action")
         self.button(self.preset_row, "Искать дальше", lambda: self.run("--skip-preset"))
@@ -401,7 +438,7 @@ class BuilderPanel:
         self.widget.add(self.progress_panel)
         self.stop_row = action_row("Подбор выполняется")
         self.stop_row.set_visible(False)
-        self.button(self.stop_row, "Остановить", self.cancel, busy=False)
+        self.stop_button = self.button(self.stop_row, "Остановить", self.cancel, busy=False)
         self.widget.add(self.stop_row)
         self.log_buffer = Gtk.TextBuffer()
         view = Gtk.TextView(buffer=self.log_buffer, editable=False, cursor_visible=False,
@@ -447,8 +484,23 @@ class BuilderPanel:
         subtitle = self.RESULTS.get(state, state)
         if status.get("strategy"):
             subtitle += f' · {status.get("strategy_title") or status["strategy"]}'
+        video = status.get("video_result")
+        if video:
+            subtitle += " · " + {"passed": "Видео — 60 с без остановки",
+                                "short": "Видео — менее 60 с подряд"}.get(video, "Видео не подтверждено")
         self.row.set_subtitle(subtitle)
-        self.name_row.set_visible(bool(status.get("save_pending")))
+        pending = bool(status.get("save_pending"))
+        self.name_row.set_visible(pending)
+        scores = status.get("fallback_scores", {})
+        self.fallback_row.set_visible(pending and bool(scores))
+        parts = []
+        if status.get("domains_score"):
+            passed, total = status["domains_score"]
+            parts.append(f"Доменные правила: {passed}/{total}")
+        parts.extend(f"{t.upper()}: {v[0]}/{v[1]}" for t, v in scores.items())
+        self.fallback_row.set_subtitle(" · ".join(parts))
+        self.more_fallback.set_visible(bool(status.get("can_improve")))
+        self.name_button.set_label("Сохранить как есть" if scores else "Сохранить")
         offer = status.get("offered_preset")
         self.preset_row.set_visible(bool(offer))
         if offer:
@@ -509,9 +561,18 @@ class BuilderPanel:
         if self.win.job is not None:
             return
         self.running = True
-        self.name_row.set_visible(False)
+        self.video_message = ""
+        self.improving = args == ("--improve-fallback",)
+        self.save_on_stop = False
+        self.name_row.set_visible(self.improving)
+        self.fallback_row.set_visible(self.improving)
         self.preset_row.set_visible(False)
-        self.name_entry.set_text("")
+        if self.improving:
+            if not self.name_entry.get_text().strip():
+                self.name_entry.set_text(time.strftime("Моя сеть %Y-%m-%d %H-%M-%S"))
+        else:
+            self.name_entry.set_text("")
+        self.stop_button.set_label("Остановить и сохранить" if self.improving else "Остановить")
         self.stage = ""
         self.group = ""
         self.result = None
@@ -525,7 +586,7 @@ class BuilderPanel:
         GLib.timeout_add(1000, self.tick)
         count = (1, 2, 4)[self.worker_count.get_selected()]
         options = [] if count == 2 or args == ("--rollback",) else ["--workers", str(count)]
-        defer = [] if args == ("--rollback",) else ["--defer-save"]
+        defer = [] if args == ("--rollback",) else ["--defer-save", "--desktop-video"]
         self.win.run_job(["build", *defer, *options, *args], "Подбор конфигурации…",
                          on_line=self.line, on_done=self.done, testing=True)
 
@@ -544,7 +605,13 @@ class BuilderPanel:
                 event = json.loads(payload)
             except ValueError:
                 return
-            if kind == "@target":
+            if kind == "@video_request":
+                self.start_video()
+                line = "Открываю YouTube в отдельном окне браузера"
+            elif kind == "@video_result":
+                line = self.video_message or "Воспроизведение не подтверждено."
+                self.progress_label.set_label(line)
+            elif kind == "@target":
                 self.group = event["label"]
                 line = f"Цель · {self.group}"
             elif kind == "@stage":
@@ -589,6 +656,8 @@ class BuilderPanel:
                 line = f'Проверяю готовую стратегию · {event["name"]}'
                 self.progress_label.set_label(line)
                 self.progress.pulse()
+            elif kind == "@media_target":
+                line = f'YouTube HTTP/3 · {event["detail"]}'
             elif kind == "@preset_target":
                 group = self.EVENT_GROUPS.get(event["group"], event["group"])
                 line = f'{event["name"]} · {group} · прошли {event["passed"]} из {event["total"]} доменов'
@@ -600,6 +669,10 @@ class BuilderPanel:
             elif kind == "@preset_rule":
                 outcome = "правило прошло" if event["ok"] else "правило отклонено"
                 line = f'{event["host"]} · {event["name"]} · {outcome}'
+            elif kind == "@fallback_search":
+                line = f'IPSet «Все» · {event["transport"].upper()} · вариант {event["index"]}'
+                self.progress_label.set_label(line)
+                self.progress.pulse()
             elif kind == "@fallback_candidate":
                 line = (f'IPSet «Все» · {event["transport"].upper()} · {event["source"]}'
                         f' · вариант {event["index"]} из {event["total"]}')
@@ -651,6 +724,8 @@ class BuilderPanel:
             elif kind == "@browser":
                 mode = {"tcp": "TCP", "quic": "HTTP/3", "standard": "обычный режим"}.get(event["mode"], event["mode"])
                 line = f'Chromium · {mode} · попытка {event["attempt"]} · ' + ("успешно" if event["ok"] else "сбой")
+                if event.get("error"):
+                    line += " · " + event["error"]
             elif kind == "@result":
                 self.result = event["status"]
                 line = self.RESULTS.get(self.result, self.result)
@@ -660,15 +735,63 @@ class BuilderPanel:
             _, end = self.log_buffer.get_iter_at_line(self.log_buffer.get_line_count() - 2000)
             self.log_buffer.delete(self.log_buffer.get_start_iter(), end)
 
+    def start_video(self):
+        job = self.win.job
+        if not self.running or not job or self.video_stop is not None:
+            return
+        stop = self.video_stop = threading.Event()
+        self.stage = "Проверка воспроизведения YouTube"
+        self.progress_label.set_label("Ожидаю запуска видео в Chrome или Chromium…")
+        self.progress.set_fraction(0)
+
+        def progress(seconds):
+            if self.video_stop is stop:
+                self.progress.set_fraction(seconds / video_check.SECONDS)
+                self.progress_label.set_label(f"Воспроизведение YouTube · {seconds} из {video_check.SECONDS} с")
+
+        def run():
+            try:
+                return video_check.check(stop, lambda value: dispatch(progress, value))
+            except (GLib.Error, OSError, subprocess.SubprocessError):
+                return None, "Не удалось запустить браузер или получить данные медиаплеера."
+
+        def finish(result):
+            if self.video_stop is not stop or self.win.job is not job:
+                return
+            self.video_stop = None
+            passed, self.video_message = result or (None, "Нет данных о воспроизведении.")
+            try:
+                job.reply.write({True: "1", False: "0", None: "?"}[passed])
+                job.reply.flush()
+            except (OSError, ValueError):
+                pass
+
+        in_background(run, finish)
+
     def cancel(self):
+        if self.improving:
+            if not self.name_entry.get_text().strip():
+                self.win.toast("Введите название для сохранения")
+                return
+            self.save_on_stop = True
         self.win.backend.spawn(["build", "--cancel"], root=True)
+        if self.video_stop:
+            self.video_stop.set()
         self.stop_row.set_title("Останавливаю подбор")
 
     def done(self, rc, lines):
+        if self.video_stop:
+            self.video_stop.set()
+            self.video_stop = None
         self.running = False
         self.progress_panel.set_visible(False)
         self.stop_row.set_visible(False)
         self.stop_row.set_title("Подбор выполняется")
+        self.improving = False
+        if self.save_on_stop and rc == 0:
+            self.save_on_stop = False
+            self.save_name()
+            return
         self.reload()
         self.win.reload_strategies()
         if rc not in (0, 130, be.TEST_CANCELLED) and self.result != "partial":
@@ -1204,7 +1327,6 @@ class SettingsPage:
         self.win = win
         self.widget, box = page_container()
         self.updating = False
-        self.fake_files = []
 
         general = Adw.PreferencesGroup(title="Основные")
         self.autostart = self.switch_row(general, "Запускать вместе с компьютером", "Обход будет включаться сам", self.on_autostart)
@@ -1228,26 +1350,22 @@ class SettingsPage:
         self.ipset_mode = Adw.ComboRow(title="Режим", model=Gtk.StringList.new([label for _, label, _ in IPSET_MODES]))
         self.ipset_mode.connect("notify::selected", lambda *_: self.on_ipset_mode())
         ipset.add(self.ipset_mode)
-        update_row = action_row("Список адресов", "Скачать свежий список из репозитория Flowseal")
-        update_button = centered_button("Обновить")
-        update_button.connect("clicked", lambda _: win.run_job(["ipset", "update"], "Скачиваю список IPSet…"))
+        update_row = action_row("Список адресов", "Применить список адресов из пакета Zapret Cap")
+        update_button = centered_button("Применить")
+        update_button.connect("clicked", lambda _: win.run_job(["ipset", "update"], "Применяю список IPSet…"))
         win.action_widgets.append(update_button)
         update_row.add_suffix(update_button)
         ipset.add(update_row)
         box.append(ipset)
 
-        fakes = Adw.PreferencesGroup(title="Активные фейки", description="Для опытных: какими данными маскируется трафик Discord и игр.")
-        self.fake_discord = Adw.ComboRow(title="Discord UDP")
-        self.fake_discord.connect("notify::selected", lambda *_: self.on_fake("discord", self.fake_discord))
-        self.fake_game = Adw.ComboRow(title="Фильтр игр UDP")
-        self.fake_game.connect("notify::selected", lambda *_: self.on_fake("game", self.fake_game))
-        fakes.add(self.fake_discord)
+        fakes = Adw.PreferencesGroup(title="Активные фейки")
+        self.fake_game = FakeRow(win, "Фильтр игр UDP", "game")
         fakes.add(self.fake_game)
         box.append(fakes)
 
         updates = Adw.PreferencesGroup(title="Обновления", description="Проверить обновления можно на главной вкладке.")
         self.update_check = self.switch_row(
-            updates, "Сообщать об обновлениях", "Новые версии приложения и стратегий Flowseal", self.on_update_check
+            updates, "Сообщать об обновлениях", "Новые версии Zapret Cap", self.on_update_check
         )
         hosts_row = action_row("Файл hosts", "Может починить веб-версию Telegram и голосовые каналы Discord")
         hosts_button = centered_button("Проверить")
@@ -1317,15 +1435,6 @@ class SettingsPage:
         if entry.get_focus_child() is None:
             entry.set_text(text)
 
-    def set_fakes(self, active, files):
-        self.updating = True
-        self.fake_files = files
-        for combo, key in ((self.fake_discord, "discord"), (self.fake_game, "game")):
-            combo.set_model(Gtk.StringList.new(files))
-            if active.get(key) in files:
-                combo.set_selected(files.index(active[key]))
-        self.updating = False
-
     def on_autostart(self, active):
         if not self.updating:
             self.win.run_job(["autostart", "on" if active else "off"], "Меняю автозапуск…")
@@ -1349,16 +1458,6 @@ class SettingsPage:
     def on_ipset_mode(self):
         if not self.updating:
             self.win.run_job(["ipset", IPSET_MODES[self.ipset_mode.get_selected()][0]], "Меняю режим IPSet…")
-
-    def on_fake(self, kind, combo):
-        if self.updating or combo.get_selected() >= len(self.fake_files):
-            return
-
-        def on_done(rc, lines):
-            self.win.finish_default(rc, lines)
-            self.win.reload_fakes()
-
-        self.win.run_job(["fakes", "set", kind, self.fake_files[combo.get_selected()]], "Меняю фейк…", on_done=on_done)
 
     def on_update_check(self, active):
         if not self.updating:
@@ -1531,7 +1630,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.notices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.notice_foreign = self.make_notice("notice-warning", "Подробнее", lambda: self.show_page("diagnostics"))
         self.notice_engine = self.make_notice("notice-warning", None, None)
-        self.notice_update = self.make_notice("notice-info", "Открыть", lambda: self.open_uri(RELEASES_URL))
         self.notice_app = self.make_notice("notice-info", "Обновить", lambda: self.start_upgrade(self.upgrade_info))
         self.notice_app.button.add_css_class("suggested-action")
         self.action_widgets.append(self.notice_app.button)
@@ -1605,10 +1703,6 @@ class MainWindow(Adw.ApplicationWindow):
             self.upgrade_checked = True
             if state.flag("update_check"):
                 in_background(self.backend.upgrade_check, self.apply_upgrade_info)
-        latest = state.get("update_available")
-        self.notice_update.set_visible(bool(latest))
-        if latest:
-            self.notice_update.label.set_label(f"Вышли новые стратегии Flowseal: {latest}")
 
     def apply_upgrade_info(self, info):
         """Итог проверки при запуске. Без сети молчим: человек ничего не просил, а обход работает и так."""
@@ -1661,7 +1755,12 @@ class MainWindow(Adw.ApplicationWindow):
         in_background(self.backend.direct_domains, lambda items: items is not None and self.sites.set_direct_domains(items))
 
     def reload_fakes(self):
-        in_background(self.backend.fakes, lambda result: result is not None and self.settings.set_fakes(*result))
+        def apply(result):
+            if result is not None:
+                self.home.fake_discord.set_fakes(*result)
+                self.settings.fake_game.set_fakes(*result)
+
+        in_background(self.backend.fakes, apply)
 
     # --- команды
 
@@ -1794,8 +1893,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def show_about(self):
         version = self.state.get("version", "")
-        flowseal = self.state.get("flowseal", "")
-        comments = f"Обход блокировок на основе zapret2. Стратегии Flowseal {flowseal}."
+        comments = "Обход блокировок на основе zapret2. Источник стратегий — проект zapret-discord-youtube автора Flowseal."
         if hasattr(Adw, "AboutDialog"):
             about = Adw.AboutDialog(application_name="Zapret Cap", application_icon=APP_ID, version=version, comments=comments,
                                     license_type=Gtk.License.MIT_X11)
