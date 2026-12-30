@@ -211,8 +211,9 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
     if gif:
         argv += ["--header", "Accept-Encoding: identity", "--max-filesize", str(DISCORD_GIF_MAX_BYTES)]
     if media is not None:
-        start = secrets.randbelow(media["filesize"] - MEDIA_BYTES + 1)
-        last_byte = start + MEDIA_BYTES - 1
+        chunk_size = min(MEDIA_BYTES, media["filesize"])
+        start = secrets.randbelow(max(1, media["filesize"] - chunk_size + 1))
+        last_byte = start + chunk_size - 1
         argv += ["--range", f"{start}-{last_byte}", "--header", "Accept-Encoding: identity"]
         agent = (media.get("http_headers") or {}).get("User-Agent")
         if agent:
@@ -283,7 +284,10 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
         if len(output) == 8:
             result["socket"] = {"src": output[6], "port": int(output[7])}
         result.update(code=int(code), connect=connect, handshake=handshake, ttfb=ttfb, speed=speed)
-        status = 200 <= code < 400
+        if kind in {"https", "http", "http-case"}:
+            status = 200 <= code < 500
+        else:
+            status = 200 <= code < 400
         if kind == "dpi":
             outcome = "ok" if rc == 0 and code > 0 else "failed"
             if rc != 0 and upload > 0 and size == 0 and elapsed >= DPI_TIMEOUT:
@@ -303,7 +307,7 @@ def curl_probe(host, address, path, kind, work, media=None, attachment=None, ca_
         if media is not None:
             mime = media_headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             expected = f'bytes {start}-{last_byte}/{media["filesize"]}'
-            status = (code == 206 and size == MEDIA_BYTES and media_headers.get("Content-Range") == expected
+            status = (code == 206 and size == chunk_size and media_headers.get("Content-Range") == expected
                       and media_headers.get("Content-Encoding", "identity").lower() == "identity"
                       and (mime.startswith(("audio/", "video/")) or mime == "application/octet-stream"))
         result["ok"] = rc == 0 and status and gap <= MAX_GAP
@@ -329,13 +333,13 @@ def media_metadata(request):
         try:
             info = h3.media_info(SimpleNamespace(
                 info_json=None, ytdlp_dir=request["ytdlp_dir"],
-                metadata_timeout=24 if request.get("first_only") else 60,
-                media_format="140[filesize>=8388608]/251[filesize>=8388608]/bv[protocol=https][filesize>=8388608]",
+                metadata_timeout=35 if request.get("first_only") else 60,
+                media_format="140/251/ba[protocol=https]/bv[protocol=https]",
                 video_url="https://www.youtube.com/watch?v=" + video,
             ))
             url, _, _ = h3.media_range(info)
             if url.port in (None, 443) and (url.hostname == "googlevideo.com" or url.hostname.endswith(".googlevideo.com")):
-                media.append({"id": video, "url": info["url"], "filesize": info["filesize"],
+                media.append({"id": video, "url": info["url"], "filesize": info.get("filesize") or MEDIA_BYTES,
                               "http_headers": info.get("http_headers", {})})
                 if request.get("first_only"):
                     break

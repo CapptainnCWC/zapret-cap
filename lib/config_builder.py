@@ -916,7 +916,9 @@ class Builder:
 
         def endpoints_for(site, pool):
             host, path, kind = site
-            return [[host, str(ipaddress.ip_address(ip)), path, kind] for ip in pool[:MAX_IPS_PER_HOST]]
+            v4 = [ip for ip in pool if ipaddress.ip_address(ip).version == 4]
+            chosen = v4 if v4 else pool
+            return [[host, str(ipaddress.ip_address(ip)), path, kind] for ip in chosen[:MAX_IPS_PER_HOST]]
 
         # Bulk requests are speed references. Keep them off the parallel lane
         # so concurrent downloads do not change the final comparison threshold.
@@ -954,6 +956,12 @@ class Builder:
             data["baseline"].extend(measurements)
         if sites:
             self.say("diagnostic", group=group, step="evidence", completed=len(sites), total=len(sites))
+        if group == "dpi":
+            alive = [item for item in data["baseline"]
+                     if item["metric"].get("ok") or item["metric"].get("connect", 0) > 0]
+            if alive:
+                data["baseline"] = alive
+                data["endpoints"] = [item["endpoint"] for item in alive]
         tested = {item["endpoint"][0] for item in data["baseline"]}
         data["missing_targets"] = sorted(set(hosts) - tested)
         if not tested:
@@ -1061,7 +1069,14 @@ class Builder:
                 return False, measurements
         measured = [sample for sample in measurements
                     if not (allow_unassessable and sample["criterion"] in DPI_UNASSESSABLE)]
-        return bool(measured) and not any(sample["criterion"] for sample in measured), measurements
+        if not measured:
+            return False, measurements
+        if allow_unassessable:
+            passed_count = sum(1 for s in measured if not s["criterion"])
+            base_ok = sum(1 for item in evidence if item["metric"].get("ok"))
+            min_required = max(base_ok + 1, int(len(measured) * 0.45))
+            return passed_count >= min_required, measurements
+        return not any(sample["criterion"] for sample in measured), measurements
 
     def integration(self, selected, log_name=None):
         self.trial(selected, debug=bool(log_name))
@@ -1813,8 +1828,22 @@ class Builder:
                 data.update(status="incomplete", unassessed=sorted(unassessed))
                 self.save()
                 return
-        if group != QUIC_PHASE and self.exhaustive_search(group, data, selected, rejected):
-            return
+        if tested:
+            all_tested = {}
+            for i in order:
+                if i in tested:
+                    path = self.candidate_dir / f"{group}-{i + 1:03d}.json"
+                    if path.is_file():
+                        res = json.loads(path.read_text(encoding="utf-8"))
+                        if any(s.get("ok") for s in res.get("stability", [])):
+                            all_tested[i] = res
+            if all_tested:
+                winners, quality = rank_candidates(all_tested)
+                for index in winners[:3]:
+                    if self.qualify(group, data, selected, queue[index]):
+                        data["selection_metrics"] = quality[index]
+                        self.save()
+                        return
         data["status"] = "exhausted"
         self.save()
 
