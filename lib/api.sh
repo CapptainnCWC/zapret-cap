@@ -13,6 +13,7 @@ api_state()
 	printf 'current=%s\n' "$(state_get current)"
 	printf 'enabled=%s\n' "$(state_get enabled 0)"
 	printf 'autostart=%s\n' "$(state_get autostart 1)"
+	printf 'disable_ipv6=%s\n' "$(state_get disable_ipv6 0)"
 	printf 'systemd=%s\n' "$(has_systemd && echo 1 || echo 0)"
 	printf 'game_mode=%s\n' "$GAME_FILTER_MODE"
 	printf 'game_tcp=%s\n' "$GAME_FILTER_TCP_RANGE"

@@ -122,7 +122,7 @@ fi
 # Изменения в соседних CLI-процессах не должны попасть в окно измерений сборщика.
 # Внутренние вызовы systemd входят через daemon-start/daemon-stop.
 case "$command" in
-	menu|use|next|auto|start|stop|autostart|test|add|remove|direct|game|game-ports|ipset|fakes|hosts|stop-foreign|uninstall|upgrade)
+	menu|use|next|auto|start|stop|autostart|disable-ipv6|test|add|remove|direct|game|game-ports|ipset|fakes|hosts|stop-foreign|uninstall|upgrade)
 		if [ "${ZAPRET_NETWORK_LOCKED:-0}" != 1 ]; then
 			mkdir -p "$RUN_DIR" || exit 1
 			export ZAPRET_NETWORK_LOCKED=1
@@ -145,6 +145,7 @@ case "$command" in
 	start) switch_start ;;
 	stop) service_remove ;;
 	autostart) autostart_set "${1:-}" ;;
+	disable-ipv6) disable_ipv6_set "${1:-}" ;;
 	test) tests_cli "$@" ;;
 	test-cancel) tests_cancel ;;
 	add) domain_add "$@" ;;

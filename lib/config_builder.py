@@ -234,9 +234,10 @@ def metric_problem(sample, reference, kind=None):
             ):
                 return "freeze"
         return "availability"
+    slack = 1.5 if (kind in {"discord-gif", "ws", "media"} or reference.get("external")) else LATENCY_SLACK
     for field in ("handshake", "ttfb"):
         baseline = reference.get(field, 0)
-        if baseline and sample.get(field, float("inf")) > max(LATENCY_FACTOR * baseline, baseline + LATENCY_SLACK):
+        if baseline and sample.get(field, float("inf")) > max(LATENCY_FACTOR * baseline, baseline + slack):
             return field
     transferred, reference_size = sample.get("bytes"), reference.get("bytes")
     # Short transfers are dominated by setup time. Compare rates only between
@@ -628,7 +629,7 @@ class Runtime:
             endpoint = (host, address, path, kind)
             data = self.probe(endpoint)
             if data.get("ok"):
-                self.external_control = (endpoint, data)
+                self.external_control = (endpoint, dict(data, external=True))
                 break
         if self.quic:
             for address in addresses[:MAX_IPS_PER_HOST]:
@@ -909,7 +910,8 @@ class Builder:
             # Positive answers may differ legitimately on CDNs.
             use_doh = bool(agreed and (not system or all(not ipaddress.ip_address(ip).is_global for ip in system)))
             if use_doh:
-                addresses[host] = sorted(agreed)
+                v4 = sorted(ip for ip in agreed if ipaddress.ip_address(ip).version == 4)
+                addresses[host] = v4 if v4 else sorted(agreed)
                 self.say("dns_choice", group=group, host=host, addresses=addresses[host])
             dns[host] = {"system": system, "doh": providers, "using_doh": use_doh}
         data["dns"] = dns
@@ -953,14 +955,14 @@ class Builder:
                     measurements = alternatives
                     self.say("dns_choice", group=group, host=host, addresses=sorted(agreed))
             if (group == "user" and not host.startswith("www.")
-                    and not any(m["metric"].get("ok") for m in measurements)):
+                    and not any(m["metric"].get("ok") or m["metric"].get("connect", 0) > 0 for m in measurements)):
                 www = "www." + host
                 w_ips = self.runtime.worker("resolve", hosts=[www]).get(www, [])
                 if w_ips:
                     w_site = (www, site[1], site[2])
                     w_meas = [self.baseline_evidence(group, data, ep)
                               for ep in endpoints_for(w_site, w_ips)]
-                    if any(m["metric"].get("ok") for m in w_meas):
+                    if any(m["metric"].get("ok") or m["metric"].get("connect", 0) > 0 for m in w_meas):
                         measurements = w_meas
                         self.say("dns_choice", group=group, host=host,
                                  addresses=[ep[1] for ep in endpoints_for(w_site, w_ips)])
@@ -2143,6 +2145,8 @@ class Builder:
                                 self.save()
                                 return
                     considered.update(finalists)
+                    if group == "user" and len(considered) >= 12:
+                        break
                 if not pending:
                     break
                 batch = pending[:40] if group == "user" else pending

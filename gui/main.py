@@ -1438,6 +1438,10 @@ class SettingsPage:
         general = Adw.PreferencesGroup(title="Основные")
         self.autostart = self.switch_row(general, "Запускать вместе с компьютером", "Обход будет включаться сам", self.on_autostart)
         self.shortcut = self.switch_row(general, "Ярлык на рабочем столе", "", self.on_shortcut)
+        self.disable_ipv6 = self.switch_row(
+            general, "Блокировать IPv6 при включённом обходе",
+            "Не даёт браузеру уходить по IPv6 мимо правил IPv4", self.on_disable_ipv6,
+        )
         box.append(general)
 
         game = Adw.PreferencesGroup(
@@ -1516,6 +1520,7 @@ class SettingsPage:
     def refresh(self, state):
         self.updating = True
         self.autostart.set_active(state.get("autostart") == "1")
+        self.disable_ipv6.set_active(state.get("disable_ipv6") == "1")
         self.autostart.row.set_subtitle(
             "Обход будет включаться сам" if state.flag("systemd") else "В этой системе нет systemd: автозапуск настраивается вручную"
         )
@@ -1545,6 +1550,10 @@ class SettingsPage:
     def on_autostart(self, active):
         if not self.updating:
             self.win.run_job(["autostart", "on" if active else "off"], "Меняю автозапуск…")
+
+    def on_disable_ipv6(self, active):
+        if not self.updating:
+            self.win.run_job(["disable-ipv6", "on" if active else "off"], "Меняю настройку IPv6…")
 
     def on_shortcut(self, active):
         if not self.updating:

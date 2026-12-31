@@ -232,7 +232,13 @@ fw_down()
 nft_up()
 {
 	local tcp="{ ${ENGINE_PORTS_TCP//,/, } }" udp="{ ${ENGINE_PORTS_UDP//,/, } }" queue="queue num $QNUM bypass"
-	local tcp_out="" tcp_in="" udp_out="" udp_in=""
+	local tcp_out="" tcp_in="" udp_out="" udp_in="" ipv6_chain=""
+	if [ "$(state_get disable_ipv6 0)" = 1 ]; then
+		ipv6_chain="chain ipv6_block {
+		type filter hook output priority filter;
+		oifname != \"lo\" meta nfproto ipv6 reject with icmp6 type admin-prohibited
+	}"
+	fi
 	if [ -n "$ENGINE_PORTS_TCP" ]; then
 		tcp_out="tcp dport $tcp ct original packets 1-$PKT_OUT_TCP $queue
 		tcp dport $tcp tcp flags & (fin | rst) != 0 $queue"
@@ -266,6 +272,7 @@ table inet $NFT_TABLE {
 		meta mark & $FWMARK != 0 tcp flags & syn != 0 return
 		meta mark & $FWMARK != 0 notrack
 	}
+	$ipv6_chain
 }
 EOF
 }
@@ -307,6 +314,9 @@ ipt_up()
 		fi
 		"$t" -t raw -N "$IPT_CHAIN_POST" 2>/dev/null
 		"$t" -t raw -A OUTPUT -j "$IPT_CHAIN_POST"
+		if [ "$t" = ip6tables ] && [ "$(state_get disable_ipv6 0)" = 1 ]; then
+			"$t" -t mangle -A "$IPT_CHAIN_POST" ! -o lo -j DROP || return 1
+		fi
 		# см. комментарий про SYN в nft_up
 		"$t" -t raw -A "$IPT_CHAIN_POST" -m mark --mark "$FWMARK/$FWMARK" -p tcp --tcp-flags syn syn -j RETURN
 		"$t" -t raw -A "$IPT_CHAIN_POST" -m mark --mark "$FWMARK/$FWMARK" -j CT --notrack
@@ -455,4 +465,16 @@ engine_start_current()
 	name="$(state_get current)"
 	[ -n "$name" ] || { err "Стратегия ещё не выбрана."; return 1; }
 	engine_start "$name"
+}
+
+disable_ipv6_set()
+{
+	case "${1:-}" in
+		on|1) state_set disable_ipv6 1; ok "Блокировка IPv6 при включённом обходе включена." ;;
+		off|0) state_set disable_ipv6 0; ok "Блокировка IPv6 при включённом обходе выключена." ;;
+		*) err "Использование: zapret disable-ipv6 on|off"; return 1 ;;
+	esac
+	if engine_running; then
+		fw_up || return 1
+	fi
 }
