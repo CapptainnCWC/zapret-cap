@@ -964,6 +964,7 @@ class Builder:
                               for ep in endpoints_for(w_site, w_ips)]
                     if any(m["metric"].get("ok") or m["metric"].get("connect", 0) > 0 for m in w_meas):
                         measurements = w_meas
+                        hosts = [www if h == host else h for h in hosts]
                         self.say("dns_choice", group=group, host=host,
                                  addresses=[ep[1] for ep in endpoints_for(w_site, w_ips)])
             data["endpoints"].extend(item["endpoint"] for item in measurements)
@@ -986,7 +987,7 @@ class Builder:
                 data["baseline"] = picked
                 data["endpoints"] = [item["endpoint"] for item in picked]
         tested = {item["endpoint"][0] for item in data["baseline"]}
-        data["missing_targets"] = sorted(set(hosts) - tested)
+        data["missing_targets"] = [] if group == "dpi" else sorted(set(hosts) - tested)
         if not tested:
             data["status"] = "incomplete"
         elif all(entry["metric"].get("ok") for entry in data["baseline"]):
@@ -1146,8 +1147,6 @@ class Builder:
                 for ep in data["endpoints"]:
                     host = ep[0]
                     by_domain[host] = by_domain.get(host, True) and checked.get(tuple(ep), False)
-                for host in data.get("missing_targets", []):
-                    by_domain[host] = False
             self.state["domains_score"] = [sum(map(bool, by_domain.values())), len(by_domain)]
         if log_name and (selected or preset_filters(self.state)):
             engine_log = self.runtime.run_dir / "nfqws2.log"
@@ -2520,7 +2519,7 @@ class Builder:
             has_profile = bool(selected or covered)
             bad = {group for group, data in self.state["groups"].items()
                    if group != QUIC_PHASE and (data["status"] not in {"healthy", "selected", "grafted"}
-                   or data.get("required_missing") or data.get("missing_targets") or data.get("unassessed"))}
+                   or data.get("required_missing") or data.get("unassessed"))}
             self.state.pop("qualification", None)
             self.runtime.check_cancel()
             fallback = self.state.get("tcp_fallback_preset")
